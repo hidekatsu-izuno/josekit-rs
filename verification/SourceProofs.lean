@@ -1,5 +1,6 @@
 import Extracted
 import JosekitSpec.Jwt
+import JosekitSpec.JsonSerialization
 
 namespace JosekitSpec.Source
 
@@ -166,5 +167,115 @@ theorem numeric_date_integer_refines (maxDateNanos seconds : Nat) (floatDuration
         0 ≤ (seconds : Int) ∧ numericDateNanos (Lean.JsonNumber.fromNat seconds) ≤ (maxDateNanos : Int)
         then some (numericDateNanos (Lean.JsonNumber.fromNat seconds)) else none)
   simp only [rounded, Int.natCast_nonneg, true_and, Int.ofNat_le]
+
+theorem json_jwe_ciphertext_refines (field : Option (Option String))
+    (decode : String → Option ByteArray) :
+    jsonJweCiphertext field decode = field.join.bind decode := by
+  cases field with
+  | none => rfl
+  | some value => cases value <;> rfl
+
+theorem json_jwe_ciphertext_empty :
+    jsonJweCiphertext (some (some "")) base64url = some ByteArray.empty := rfl
+
+theorem json_jwe_ciphertext_from_object (value : Lean.Json) :
+    jsonJweCiphertext ((value.getObjVal? "ciphertext").toOption.map (·.getStr?.toOption))
+      base64url = (jsonCiphertext value).bind base64url := by
+  rw [json_jwe_ciphertext_refines]
+  unfold jsonCiphertext
+  cases (value.getObjVal? "ciphertext").toOption <;> rfl
+
+theorem json_jwe_writes_empty_ciphertext (encode : ByteArray → String)
+    (empty : encode ByteArray.empty = "") :
+    jsonJweCiphertextMember ByteArray.empty encode = ",\"ciphertext\":\"\"" := by
+  simp [jsonJweCiphertextMember, empty]
+
+theorem json_jwe_external_aad_refines (aad : Option ByteArray) (encode : ByteArray → String) :
+    jsonJweExternalAad aad encode = externalAadMember aad encode := by
+  cases aad with
+  | none => rfl
+  | some bytes => by_cases empty : bytes = ByteArray.empty <;>
+      simp [jsonJweExternalAad, externalAadMember, Option.filter, empty]
+
+theorem json_jwe_authentication_input_refines (protectedHeader encodedAad : Option String) :
+    jsonJweAuthenticationInput protectedHeader encodedAad = jsonAad protectedHeader encodedAad := by
+  cases protectedHeader <;> cases encodedAad <;> rfl
+
+theorem json_jwe_empty_aad_omitted (protectedHeader : Option String)
+    (bytes : ByteArray) (encode : ByteArray → String) (empty : bytes.size = 0) :
+    let encoded := jsonJweExternalAad (some bytes) encode
+    jsonJweAadMember encoded = "" ∧
+      jsonJweAuthenticationInput protectedHeader encoded = protectedHeader.getD "" := by
+  rw [json_jwe_external_aad_refines]
+  rw [ByteArray.size_eq_zero_iff] at empty
+  subst bytes
+  cases protectedHeader <;> simp [externalAadMember, jsonJweAadMember,
+    jsonJweAuthenticationInput]
+
+theorem json_jwe_nonempty_aad (protectedHeader : Option String)
+    (bytes : ByteArray) (encode : ByteArray → String) (nonempty : bytes.size ≠ 0) :
+    let encoded := jsonJweExternalAad (some bytes) encode
+    jsonJweAadMember encoded = ",\"aad\":\"" ++ encode bytes ++ "\"" ∧
+      jsonJweAuthenticationInput protectedHeader encoded =
+        protectedHeader.getD "" ++ ("." ++ encode bytes) := by
+  simp only [json_jwe_external_aad_refines, json_jwe_authentication_input_refines]
+  have nonemptyBytes : bytes ≠ ByteArray.empty :=
+    fun equality => nonempty (ByteArray.size_eq_zero_iff.mpr equality)
+  simp [externalAadMember, nonemptyBytes, jsonJweAadMember, jsonAad_external]
+
+theorem json_jwe_recipient_refines (headerLen : Nat) (header : String)
+    (encodedKey : Option String) :
+    jsonJweRecipient headerLen header encodedKey =
+      recipientObject (if headerLen = 0 then none else some header) encodedKey := by
+  cases headerLen <;> cases encodedKey <;> simp [jsonJweRecipient, recipientObject,
+    String.append_assoc]
+  have joined : "," ++ "\"encrypted_key\":\"" = ",\"encrypted_key\":\"" := by decide
+  rw [← joined]
+  simp only [String.append_assoc]
+
+theorem json_jwe_recipient_without_header (header : String) (encodedKey : Option String) :
+    jsonJweRecipient 0 header encodedKey = recipientObject none encodedKey := by
+  simp [json_jwe_recipient_refines]
+
+theorem json_jwe_empty_recipient (header : String) :
+    jsonJweRecipient 0 header none = "{}" := by
+  rw [json_jwe_recipient_without_header]
+  decide
+
+/-- The float branch for whole seconds is confined to the exact integer mantissa range. -/
+theorem date_setter_whole_seconds (seconds : Nat) (preferInteger : Bool) :
+    dateIntegerEncoding seconds 0 preferInteger = some seconds ∨
+      (dateIntegerEncoding seconds 0 preferInteger = none ∧ seconds * 10 ≤ 2 ^ 53) := by
+  by_cases bound : seconds ≤ (2 ^ 53 : Nat) / 10
+  · cases preferInteger <;>
+      simp [dateIntegerEncoding, Nat.not_lt_of_ge bound, (Nat.le_div_iff_mul_le (by decide)).mp bound]
+  · have above : (2 ^ 53 : Nat) / 10 < seconds := Nat.lt_of_not_ge bound
+    simp [dateIntegerEncoding, above]
+
+theorem date_setter_large_integer_round_trip (maxDateNanos seconds : Nat) (preferInteger : Bool)
+    (large : (2 ^ 53 : Nat) / 10 < seconds) :
+    (dateIntegerEncoding seconds 0 preferInteger).bind (fun written =>
+      numericDate (some (some written, none))
+        (fun nanos => if nanos ≤ maxDateNanos then some (nanos : Int) else none)) =
+      readNumericDate maxDateNanos (.num (Lean.JsonNumber.fromNat seconds)) := by
+  rw [show dateIntegerEncoding seconds 0 preferInteger = some seconds by
+    simp [dateIntegerEncoding, large]]
+  exact numeric_date_integer_refines maxDateNanos seconds none
+
+theorem compression_equality (left right : String) :
+    compressionEq left right = true ↔ left = right := by
+  simp [compressionEq]
+
+theorem encryption_equality (left right : String × Nat × Nat) :
+    encryptionEq left right = true ↔ left = right := by
+  simp [encryptionEq, Prod.ext_iff, and_assoc]
+
+theorem jwe_context_equality (left right : JweConfig) :
+    jweContextEq left right = true ↔ left = right := by
+  simp [jweContextEq, Prod.ext_iff, and_assoc]
+
+theorem jwt_context_equality (left right : List String × JweConfig) :
+    jwtContextEq left right = true ↔ left = right := by
+  simp [jwtContextEq, jwe_context_equality, Prod.ext_iff]
 
 end JosekitSpec.Source

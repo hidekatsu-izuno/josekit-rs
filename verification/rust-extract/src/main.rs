@@ -6,6 +6,8 @@ use syn::{
     Block, Expr, ImplItem, ImplItemFn, Item, Stmt,
 };
 
+mod regressions;
+
 type Check<T> = Result<T, String>;
 
 fn parsed_tokens<T: Parse + ToTokens>(code: &str) -> Check<String> {
@@ -592,6 +594,7 @@ fn main() -> Check<()> {
     gcm(&rust_file(root, "src/jwe/enc/aesgcm.rs")?)?;
     jwt(&rust_file(root, "src/jwt/jwt_context.rs")?)?;
     numeric_date(&rust_file(root, "src/jwt/jwt_payload.rs")?)?;
+    regressions::extract(root)?;
     println!("end JosekitSpec.Source");
     Ok(())
 }

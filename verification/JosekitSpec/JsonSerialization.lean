@@ -26,8 +26,30 @@ def jsonAad (protectedHeader external : Option String) : String :=
 theorem jsonAad_external (protectedHeader : Option String) (external : String) :
     jsonAad protectedHeader (some external) = protectedHeader.getD "" ++ ("." ++ external) := rfl
 
+/-- The external AAD member represents a nonempty byte sequence. -/
+def externalAadMember (aad : Option ByteArray) (encode : ByteArray → String) : Option String := do
+  let bytes ← aad
+  if bytes.size = 0 then none else some (encode bytes)
+
+/-- Each recipient has an object with optional header and encrypted-key members. -/
+def recipientObject (header encryptedKey : Option String) : String :=
+  "{" ++ String.intercalate "," ((header.map ("\"header\":" ++ ·)).toList ++
+    (encryptedKey.map (fun key => "\"encrypted_key\":\"" ++ key ++ "\"")).toList) ++ "}"
+
 private def emptyObject : Json := Json.mkObj []
 private def text (value : Json) : Option String := value.getStr?.toOption
+
+def jsonCiphertext (value : Json) : Option String :=
+  (value.getObjVal? "ciphertext").toOption >>= text
+
+/-- RFC 7516 §7.2.1 requires the member, and RFC 7515 §2 encodes zero bytes as "". -/
+theorem jsonCiphertext_empty :
+    jsonCiphertext (Json.mkObj [("ciphertext", .str "")]) = some "" := by decide
+
+theorem jsonCiphertext_missing : jsonCiphertext (Json.mkObj []) = none := by decide
+
+theorem jsonCiphertext_not_string :
+    jsonCiphertext (Json.mkObj [("ciphertext", .null)]) = none := by decide
 
 private def readObj (value : Json) : Option Json :=
   value.getObj?.toOption.map fun _ => value
@@ -84,7 +106,7 @@ def prepareJsonJwe (value : Json) (policy : DecryptionPolicy) :
     let _ ← external.mapM base64url
     let candidates ← members value "recipients"
     let iv ← optionalField value "iv" nonemptyText
-    let ciphertext ← (value.getObjVal? "ciphertext").toOption >>= text
+    let ciphertext ← jsonCiphertext value
     let tag ← optionalField value "tag" nonemptyText
     candidates.mapM fun recipient => do
       let header ← optionalField recipient "header" readObj

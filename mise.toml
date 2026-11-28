@@ -2,6 +2,11 @@
 "github:leanprover/lean4" = "4.36.0"
 rust = "latest"
 
+[tasks.test]
+description = "Run the Rust tests across cryptographic backends"
+raw = true
+run = "./scripts/test-backends.sh"
+
 [tasks.test-ephyra]
 description = "Run the Ephyra property tests for josekit"
 raw = true

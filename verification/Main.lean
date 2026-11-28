@@ -136,6 +136,22 @@ private def expected (maxDateNanos : Nat) (input : Json) : Except String Json :=
   | "numericDate" =>
     let claim : Json ← field input "value"
     return toJson ((readNumericDate maxDateNanos claim).map toString)
+  | "typedNumericDate" =>
+    let seconds : Nat ← field input "seconds"
+    let date := (readNumericDate maxDateNanos (.num (JsonNumber.fromNat seconds))).map toString
+    return toJson [date, date]
+  | "jsonJweMembers" =>
+    let aad : Option (Array Nat) ← field input "aad"
+    let header : Bool ← field input "recipientHeader"
+    let key : Bool ← field input "encryptedKey"
+    let empty : Bool ← field input "emptyPlaintext"
+    return Json.mkObj [("aad", toJson (aad.filter (!·.isEmpty))),
+      ("recipientHeader", toJson header), ("encryptedKey", toJson key),
+      ("emptyCiphertext", toJson empty)]
+  | "contextEquality" =>
+    let left : Array Bool ← field input "left"
+    let right : Array Bool ← field input "right"
+    return toJson (left == right)
   | "jwk" =>
     let value : Json ← field input "value"
     return toJson (Jwk.read value).isSome

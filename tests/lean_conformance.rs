@@ -6,7 +6,8 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{bail, Result};
-use josekit::jwe::{self, Dir, JweContext, JweHeader, JweHeaderSet};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use josekit::jwe::{self, Dir, JweContext, JweHeader, JweHeaderSet, A128KW};
 use josekit::jwk::{Jwk, JwkSet};
 use josekit::jws::{self, JwsContext, JwsHeader, JwsHeaderSet, HS256};
 use josekit::jwt::{self, JwtContext, JwtPayload, JwtPayloadValidator};
@@ -36,11 +37,14 @@ fn public_api_matches_lean_spec() -> Result<()> {
     compact_jws(&mut cases)?;
     compact_jwe(&mut cases)?;
     json_serializations(&mut cases)?;
+    json_jwe_members(&mut cases)?;
     compact_flow::collect(&mut cases);
     external_vectors(&mut cases)?;
     validate_claims(&mut cases);
     let max_date_nanos = max_numeric_date_nanos();
     numeric_dates(&mut cases, max_date_nanos);
+    typed_numeric_dates(&mut cases, max_date_nanos)?;
+    context_equality(&mut cases);
     base64url_cases(&mut cases)?;
     jwk_sets(&mut cases)?;
 
@@ -122,6 +126,85 @@ fn numeric_dates(cases: &mut Vec<Value>, max_date_nanos: u128) {
                 json!(actual),
             );
         }
+    }
+}
+
+fn typed_numeric_dates(cases: &mut Vec<Value>, max_date_nanos: u128) -> Result<()> {
+    let last_second = (max_date_nanos / 1_000_000_000) as u64;
+    let float_limit = (1u64 << f64::MANTISSA_DIGITS) / 10;
+    let dates = [
+        0,
+        10,
+        float_limit,
+        float_limit + 1,
+        (1u64 << 53) + 1,
+        900_719_925_474_102_272,
+        last_second,
+    ];
+    let setters = [
+        (
+            "exp",
+            JwtPayload::set_expires_at as fn(&mut JwtPayload, &SystemTime),
+            JwtPayload::expires_at as fn(&JwtPayload) -> Option<SystemTime>,
+        ),
+        ("nbf", JwtPayload::set_not_before, JwtPayload::not_before),
+        ("iat", JwtPayload::set_issued_at, JwtPayload::issued_at),
+    ];
+    for (field, set, get) in setters {
+        let nanos = |payload: &JwtPayload| {
+            get(payload)
+                .and_then(|value| value.duration_since(SystemTime::UNIX_EPOCH).ok())
+                .map(|duration| duration.as_nanos().to_string())
+        };
+        for seconds in dates.into_iter().filter(|&value| value <= last_second) {
+            let time = SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+            let mut payload = JwtPayload::new();
+            set(&mut payload, &time);
+            let claims: josekit::Map<String, Value> = serde_json::from_str(&payload.to_string())?;
+            let decoded = JwtPayload::from_map(claims).ok();
+            observe(
+                cases,
+                format!("typed NumericDate {field}={seconds}"),
+                json!({"kind":"typedNumericDate","seconds":seconds}),
+                json!([nanos(&payload), decoded.as_ref().and_then(nanos)]),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn context_equality(cases: &mut Vec<Value>) {
+    let default = JweContext::new();
+    let mut without_compression = default.clone();
+    without_compression.remove_compression("DEF");
+    let mut without_encryption = default.clone();
+    without_encryption.remove_content_encryption("A128GCM");
+    let mut with_critical = default.clone();
+    with_critical.add_acceptable_critical("example");
+    for (changed, config) in [
+        (&default.clone(), [false, false, false]),
+        (&without_compression, [true, false, false]),
+        (&without_encryption, [false, true, false]),
+        (&with_critical, [false, false, true]),
+    ] {
+        observe(
+            cases,
+            format!("JWE context equality {config:?}"),
+            json!({"kind":"contextEquality","left":[false,false,false],"right":config}),
+            json!(default == *changed),
+        );
+    }
+
+    let default = JwtContext::new();
+    let mut with_critical = default.clone();
+    with_critical.add_acceptable_critical("example");
+    for (changed, has_critical) in [(&default.clone(), false), (&with_critical, true)] {
+        observe(
+            cases,
+            format!("JWT context equality with critical={has_critical}"),
+            json!({"kind":"contextEquality","left":[false],"right":[has_critical]}),
+            json!(default == *changed),
+        );
     }
 }
 
@@ -726,6 +809,89 @@ fn json_serializations(cases: &mut Vec<Value>) -> Result<()> {
         &general,
         &general,
         payload,
+    )?;
+    Ok(())
+}
+
+fn json_jwe_members(cases: &mut Vec<Value>) -> Result<()> {
+    let mut shared = JweHeaderSet::new();
+    shared.set_content_encryption("A256GCM", true);
+    shared.set_algorithm("dir", true);
+    let direct = Dir.encrypter_from_bytes(ENCRYPTION_KEY)?;
+    let mut recipient_header = JweHeader::new();
+    recipient_header.set_key_id("recipient");
+
+    let mut record = |name: String, wire: &str, aad: Option<&[u8]>, header, key, empty| {
+        let wire: Value = serde_json::from_str(wire)?;
+        let recipient = wire
+            .get("recipients")
+            .map(|items| &items[0])
+            .unwrap_or(&wire);
+        let decoded_aad = wire
+            .get("aad")
+            .map(|value| -> Result<_> {
+                let encoded = value
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("non-string AAD"))?;
+                Ok(URL_SAFE_NO_PAD.decode(encoded)?)
+            })
+            .transpose()?;
+        observe(
+            cases,
+            name,
+            json!({
+                "kind":"jsonJweMembers","aad":aad,"recipientHeader":header,
+                "encryptedKey":key,"emptyPlaintext":empty
+            }),
+            json!({
+                "aad":decoded_aad,"recipientHeader":recipient.get("header").is_some(),
+                "encryptedKey":recipient.get("encrypted_key").is_some(),
+                "emptyCiphertext":wire["ciphertext"].as_str() == Some("")
+            }),
+        );
+        Ok::<_, anyhow::Error>(())
+    };
+
+    for payload in [&b""[..], &b"payload"[..]] {
+        for aad in [None, Some(&b""[..]), Some(&b"external data"[..])] {
+            let general =
+                jwe::serialize_general_json(payload, Some(&shared), &[(None, &direct)], aad)?;
+            let flattened = jwe::serialize_flattened_json(
+                payload,
+                Some(&shared),
+                Some(&recipient_header),
+                aad,
+                &direct,
+            )?;
+            record(
+                format!("General JSON JWE members {payload:?}, {aad:?}"),
+                &general,
+                aad,
+                false,
+                false,
+                payload.is_empty(),
+            )?;
+            record(
+                format!("Flattened JSON JWE members {payload:?}, {aad:?}"),
+                &flattened,
+                aad,
+                true,
+                false,
+                payload.is_empty(),
+            )?;
+        }
+    }
+
+    shared.set_algorithm("A128KW", true);
+    let wrapped = A128KW.encrypter_from_bytes(&ENCRYPTION_KEY[..16])?;
+    let token = jwe::serialize_general_json(b"payload", Some(&shared), &[(None, &wrapped)], None)?;
+    record(
+        "General JSON JWE recipient with only an encrypted key".to_owned(),
+        &token,
+        None,
+        false,
+        true,
+        false,
     )?;
     Ok(())
 }

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 cd -- "$(dirname -- "$0")"
-lake build JosekitSpec.RustPrimitives JosekitSpec.Jwt
+lake build JosekitSpec.RustPrimitives JosekitSpec.Jwt JosekitSpec.JsonSerialization
 proof_dir="$(mktemp -d "$PWD/.lake/source-proof.XXXXXX")"
 trap 'rm -rf -- "$proof_dir"' EXIT
 cargo run --quiet --locked --manifest-path rust-extract/Cargo.toml \
