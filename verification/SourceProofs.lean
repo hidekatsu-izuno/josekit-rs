@@ -214,33 +214,21 @@ theorem jwt_header_guard (critical : Option (List String)) :
     jwtHeaderGuard critical = true ↔ "b64" ∉ critical.getD [] := by
   cases critical <;> simp [jwtHeaderGuard, Option.any]
 
-theorem numeric_date_iff (number : Option (Option Nat × Option Nat))
+theorem numeric_date_iff (number : Option NumericDateInput)
     (checkedAdd : Nat → Option α) (value : α) :
     numericDate number checkedAdd = some value ↔
-      ∃ wholeSeconds floatDuration nanos, number = some (wholeSeconds, floatDuration) ∧
-        (wholeSeconds.map (1000000000 * ·)).or floatDuration = some nanos ∧
+      ∃ input nanos, number = some input ∧ input.durationNanos = some nanos ∧
           checkedAdd nanos = some value := by
-  change (number.bind fun (wholeSeconds, floatDuration) =>
-    ((wholeSeconds.map (1000000000 * ·)).or floatDuration).bind checkedAdd) = some value ↔ _
+  change (number.bind fun input => input.durationNanos.bind checkedAdd) = some value ↔ _
   simp only [Option.bind_eq_some_iff]
   constructor
-  · rintro ⟨⟨wholeSeconds, floatDuration⟩, found, nanos, duration, added⟩
-    exact ⟨wholeSeconds, floatDuration, nanos, found, duration, added⟩
-  · rintro ⟨wholeSeconds, floatDuration, nanos, found, duration, added⟩
-    exact ⟨(wholeSeconds, floatDuration), found, nanos, duration, added⟩
+  · rintro ⟨input, found, nanos, duration, added⟩
+    exact ⟨input, nanos, found, duration, added⟩
+  · rintro ⟨input, nanos, found, duration, added⟩
+    exact ⟨input, found, nanos, duration, added⟩
 
-theorem numeric_date_integer_refines (maxDateNanos seconds : Nat) (floatDuration : Option Nat) :
-    numericDate (some (some seconds, floatDuration))
-        (fun nanos => if nanos ≤ maxDateNanos then some (nanos : Int) else none) =
-      readNumericDate maxDateNanos (.num (Lean.JsonNumber.fromNat seconds)) := by
-  have rounded : numericDateNanos (Lean.JsonNumber.fromNat seconds) =
-      ((1000000000 * seconds : Nat) : Int) := by
-    simp only [numericDateNanos, Lean.JsonNumber.fromNat, Int.natCast_mul] <;> rfl
-  change (if 1000000000 * seconds ≤ maxDateNanos then
-      some ((1000000000 * seconds : Nat) : Int) else none) = (if
-        0 ≤ (seconds : Int) ∧ numericDateNanos (Lean.JsonNumber.fromNat seconds) ≤ (maxDateNanos : Int)
-        then some (numericDateNanos (Lean.JsonNumber.fromNat seconds)) else none)
-  simp only [rounded, Int.natCast_nonneg, true_and, Int.ofNat_le]
+theorem numeric_date_refines (target : DateTarget) (number : Option NumericDateInput) :
+    numericDate number target.checkedAdd = readNumericDate target number := rfl
 
 theorem json_jwe_ciphertext_refines (field : Option (Option String))
     (decode : String → Option ByteArray) :
@@ -307,15 +295,14 @@ theorem date_setter_whole_seconds (seconds : Nat) (preferInteger : Bool) :
   · have above : (2 ^ 53 : Nat) / 10 < seconds := Nat.lt_of_not_ge bound
     simp [dateIntegerEncoding, above]
 
-theorem date_setter_large_integer_round_trip (maxDateNanos seconds : Nat) (preferInteger : Bool)
+theorem date_setter_large_integer_round_trip (target : DateTarget) (seconds : Nat) (preferInteger : Bool)
     (large : (2 ^ 53 : Nat) / 10 < seconds) :
     (dateIntegerEncoding seconds 0 preferInteger).bind (fun written =>
-      numericDate (some (some written, none))
-        (fun nanos => if nanos ≤ maxDateNanos then some (nanos : Int) else none)) =
-      readNumericDate maxDateNanos (.num (Lean.JsonNumber.fromNat seconds)) := by
+      numericDate (some ⟨some written, none⟩) target.checkedAdd) =
+      readNumericDate target (some ⟨some seconds, none⟩) := by
   rw [show dateIntegerEncoding seconds 0 preferInteger = some seconds by
     simp [dateIntegerEncoding, large]]
-  exact numeric_date_integer_refines maxDateNanos seconds none
+  exact numeric_date_refines target _
 
 theorem compression_equality (left right : String) :
     compressionEq left right = true ↔ left = right := by

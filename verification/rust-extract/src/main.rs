@@ -558,14 +558,14 @@ fn numeric_date(file: &syn::File) -> Check<()> {
         (
             r#"let number = value.as_number()
             .ok_or_else(|| anyhow::anyhow!("The JWT {key} payload claim must be a number."))?;"#,
-            "  let (wholeSeconds, floatDuration) ← number",
+            "  let number ← number",
         ),
         (
             r#"let duration = match number.as_u64() {
             Some(seconds) => Some(Duration::from_secs(seconds)),
             None => number.as_f64().and_then(|seconds| Duration::try_from_secs_f64(seconds).ok()),
         };"#,
-            "  let duration := (wholeSeconds.map (1000000000 * ·)).or floatDuration",
+            "  let duration := (number.integerSeconds.map (1000000000 * ·)).or (number.floatBits.bind binary64DurationNanos)",
         ),
         (
             r#"duration.and_then(|duration| SystemTime::UNIX_EPOCH.checked_add(duration))
@@ -579,7 +579,7 @@ fn numeric_date(file: &syn::File) -> Check<()> {
     ];
     let body = translate(&function.block.stmts, &rules, "NumericDate conversion")?;
     println!(
-        r#"def numericDate (number : Option (Option Nat × Option Nat))
+        r#"def numericDate (number : Option NumericDateInput)
     (checkedAdd : Nat → Option α) : Option α := do
 {body}
 "#

@@ -5,6 +5,10 @@ open Lean JosekitSpec
 private def field [FromJson α] (value : Json) (name : String) : Except String α :=
   value.getObjValAs? α name
 
+private def dateInputs (input : Json) : Except String (String → Option NumericDateInput) := do
+  let fields : Json ← field input "dateInputs"
+  return fun key => (field (α := Option NumericDateInput) fields key).toOption.join
+
 private def bytesJson (bytes : ByteArray) : Json :=
   toJson (bytes.data.map UInt8.toNat)
 
@@ -71,7 +75,7 @@ private def keySetTrace (input : Json) : Except String Json := do
       ("lookups", toJson found)])
   return toJson snapshots
 
-private def expected (maxDateNanos : Nat) (input : Json) : Except String Json := do
+private def expected (target : DateTarget) (input : Json) : Except String Json := do
   match ← field (α := String) input "kind" with
   | "inspect" =>
     return toJson ((inspectHeader (← field input "wire")).map Header.value)
@@ -80,7 +84,7 @@ private def expected (maxDateNanos : Nat) (input : Json) : Except String Json :=
     let policy ← field input "policy"
     let reference := referenceVerifier (← field input "reference")
     if ← field (α := Bool) input "jwt" then
-      return toJson ((decodeSignedJwt maxDateNanos wire policy reference).map Claims.value)
+      return toJson ((decodeSignedJwt target (← dateInputs input) wire policy reference).map Claims.value)
     else
       return toJson ((verifyJws wire policy false reference).map bytesJson)
   | "jwe" =>
@@ -88,7 +92,7 @@ private def expected (maxDateNanos : Nat) (input : Json) : Except String Json :=
     let policy : DecryptionPolicy := { toVerificationPolicy := ← field input "policy" }
     let reference := referenceDecrypter (← field input "reference") (← field input "plaintext")
     if ← field (α := Bool) input "jwt" then
-      return toJson ((decodeEncryptedJwt maxDateNanos wire policy reference).map Claims.value)
+      return toJson ((decodeEncryptedJwt target (← dateInputs input) wire policy reference).map Claims.value)
     else
       return toJson ((decryptJwe wire policy reference).map bytesJson)
   | "jwsFlow" =>
@@ -149,13 +153,15 @@ private def expected (maxDateNanos : Nat) (input : Json) : Except String Json :=
   | "claims" =>
     let claims : Json ← field input "claims"
     let policy ← field input "policy"
-    return toJson ((Claims.read maxDateNanos claims).any (·.accepts policy))
+    return toJson ((Claims.read target (← dateInputs input) claims).any (·.accepts policy))
   | "numericDate" =>
-    let claim : Json ← field input "value"
-    return toJson ((readNumericDate maxDateNanos claim).map toString)
+    let number ← field input "dateInput"
+    return toJson ((readNumericDate target number).map toString)
+  | "binary64Duration" =>
+    return toJson ((binary64DurationNanos (← field input "bits")).map toString)
   | "typedNumericDate" =>
     let seconds : Nat ← field input "seconds"
-    let date := (readNumericDate maxDateNanos (.num (JsonNumber.fromNat seconds))).map toString
+    let date := (readNumericDate target (some ⟨some seconds, none⟩)).map toString
     return toJson [date, date]
   | "jsonJweMembers" =>
     let aad : Option (Array Nat) ← field input "aad"
@@ -244,6 +250,9 @@ def main : IO UInt32 := do
     | IO.eprintln "expected a target NumericDate limit"; return 2
   let some maxDateNanos := limit.toNat?
     | IO.eprintln "expected a nonnegative NumericDate limit"; return 2
+  let .ok (resolution + 1) := field (α := Nat) request "dateResolutionNanos"
+    | IO.eprintln "expected a positive NumericDate resolution"; return 2
+  let target : DateTarget := ⟨maxDateNanos, resolution + 1⟩
   let .ok cases := field (α := Array Json) request "cases"
     | IO.eprintln "expected a JSON array of Rust API observations"; return 2
   if cases.isEmpty then
@@ -252,7 +261,7 @@ def main : IO UInt32 := do
   let mut failures := 0
   for sample in cases do
     let name := (field (α := String) sample "name").toOption.getD "<unknown case>"
-    match expected maxDateNanos sample, field (α := Json) sample "actual" with
+    match expected target sample, field (α := Json) sample "actual" with
     | .ok spec, .ok actual =>
       if spec != actual then
         failures := failures + 1

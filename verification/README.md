@@ -65,7 +65,7 @@ imports the freshly generated module and proves the following correspondences:
 | Compact JWE authentication tail | For every framed input and every key-unwrapping, authentication, and decompression function, the trace and outcome agree with the Compact flow model. |
 | Compact JWS and JWE writers | The JWS writer signs the bytes of the protected and payload segments joined by a dot. The JWE writer passes the encoded protected header as AAD. The projected writer results conform to the three- and five-segment layouts, including empty segments. The Base64url JWS and uncompressed JWE round-trip theorems compose these writers with the authenticated reader tails under the stated encoder, decoder and cryptographic callback contracts. |
 | AES-GCM decryption guards and JWT header guard | The IV and tag checks pass exactly for a present 12-byte IV and a 16-byte tag. The JWT guard accepts exactly when the critical names omit `b64`. |
-| JWT NumericDate conversion | Conversion succeeds only when it obtains a duration and checked addition to the epoch succeeds. For unsigned integer seconds it agrees with the Lean NumericDate reader under the target's checked-addition contract. |
+| JWT NumericDate conversion | The extracted conversion agrees with the Lean reader for unsigned integer seconds and binary64 seconds under the duration and target checked-addition contracts. The reader rounds binary64 seconds to the nearest nanosecond, with exact ties rounded to even. |
 | JSON JWE `ciphertext` member | Both writers emit the Base64url string, including `""` when the encoder maps zero bytes to the empty string. The reader delegates every string to the decoder and rejects absent and non-string members. The Lean Base64url decoder maps `""` to zero bytes. |
 | JSON JWE AAD and General recipient members | Both writers omit empty external AAD from the output and omit the dot separator from the authenticated input. Nonempty AAD follows the encoded protected header with a dot as specified. The General writer renders an object for each prepared recipient with optional `header` and `encrypted_key`, including `{}` when both are absent. |
 | JSON JWS and JWE round trips | Under the codec, caller selection and crypto contracts, the checked writers and readers recover the original payload in either layout. JWS preserves the signing input for encoded and unencoded UTF-8 payloads. JWE preserves the AAD, encrypted key, ciphertext, and nonempty IV and tag passed to its authentication flow. Successful decompression recovers the original plaintext when compression is configured. |
@@ -117,9 +117,8 @@ remain outside the round-trip theorem.
 The NumericDate setter checks cover the representation decision for
 the supplied duration and the model of its integer reader. They rely on the
 standard duration operations and exact JSON representation of unsigned integer
-seconds. Public API tests exercise floating-point conversion and `serde_json`'s
-parser on selected inputs. Context equality uses the standard library's derived
-field, set and map comparisons and assumes stable algorithm metadata.
+seconds. Context equality uses the standard library's derived field, set and
+map comparisons and assumes stable algorithm metadata.
 
 RFC 7516 §7.2.1 requires `ciphertext` even when its value encodes zero bytes.
 AES-GCM supplies its authentication tag separately in JWE, and the Base64url
@@ -163,12 +162,18 @@ conformance result is bounded by the tested inputs. Cryptographic primitive
 correctness and key import formats such as PEM and DER remain outside the
 proof scope.
 
-The NumericDate model requires nonnegative dates and takes the target's
-maximum duration addable to the Unix epoch as an input. The conformance
-runner obtains this limit through checked `SystemTime` addition. Both sides
-reject dates above the bound, including `{"exp":1e100}`. The checks include
-the last representable whole second and the next second when available.
-The Lean model rounds decimal fractions to nanoseconds. Rust converts
-fractional JSON numbers from binary floating point, and platform-specific
-time precision and fractional rounding boundaries remain outside the
-refinement theorem.
+NumericDate conversion takes the outputs of `serde_json::Number::as_u64` and
+`as_f64` as inputs. Unsigned integer seconds take precedence. The floating-point
+path decodes the binary64 bits and computes the rounded nanoseconds with integer
+arithmetic. For example, the binary64 value parsed from `0.0000000015` seconds
+rounds to 1 ns. Both an even and an odd lower nanosecond are checked at exact
+ties. Negative nonzero values, nonfinite values and values at or above 2^64
+seconds are rejected on the binary64 path.
+
+The conformance runner measures the target's `SystemTime` bound and resolution.
+It compares the model with the public date getters and compares the binary64
+conversion with `Duration::try_from_secs_f64` on samples spanning every
+exponent that can produce a positive, representable duration. The Lean
+refinement assumes the measured target contract and the modeled standard-library
+duration behavior. The conversion from decimal JSON text to binary64 by
+`serde_json` and the implementation of `SystemTime` remain trust boundaries.

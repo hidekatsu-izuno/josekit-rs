@@ -4,26 +4,62 @@ namespace JosekitSpec
 
 open Lean
 
-/-- Normalize an exact decimal NumericDate to nanoseconds. -/
-def numericDateNanos (number : JsonNumber) : Int :=
-  if number.exponent = 0 then 1000000000 * number.mantissa else
-    let denominator : Int := 10 ^ number.exponent
-    (2 * number.mantissa * 1000000000 + denominator) / (2 * denominator)
+private def roundToEven (numerator denominator : Nat) : Nat :=
+  let quotient := numerator / denominator
+  let twiceRemainder := 2 * (numerator % denominator)
+  if denominator < twiceRemainder ∨
+      (denominator = twiceRemainder ∧ quotient % 2 = 1) then quotient + 1 else quotient
 
-/-- The time limit is the target's maximum duration that can be added to the Unix epoch. -/
-def readNumericDate (maxDateNanos : Nat) (value : Json) : Option Int := do
-  let number ← value.getNum?.toOption
-  let nanos := numericDateNanos number
-  if 0 ≤ number.mantissa ∧ nanos ≤ maxDateNanos then some nanos else none
+private theorem roundToEven_at_half (numerator denominator : Nat)
+    (half : denominator = 2 * (numerator % denominator)) :
+    roundToEven numerator denominator = numerator / denominator + (numerator / denominator) % 2 := by
+  have notAbove : ¬ denominator < 2 * (numerator % denominator) := by omega
+  by_cases odd : numerator / denominator % 2 = 1
+  · unfold roundToEven
+    dsimp only
+    rw [ite_eq_left (Or.inr ⟨half, odd⟩), odd]
+  · have even : numerator / denominator % 2 = 0 := by omega
+    simp [roundToEven, notAbove, even]
 
-theorem readNumericDate_iff (maxDateNanos : Nat) (number : JsonNumber) (nanos : Int) :
-    readNumericDate maxDateNanos (.num number) = some nanos ↔
-      0 ≤ number.mantissa ∧ numericDateNanos number ≤ maxDateNanos ∧
-        nanos = numericDateNanos number := by
-  change (if 0 ≤ number.mantissa ∧ numericDateNanos number ≤ (maxDateNanos : Int) then
-    some (numericDateNanos number) else none) = some nanos ↔ _
-  by_cases bound : 0 ≤ number.mantissa ∧ numericDateNanos number ≤ (maxDateNanos : Int) <;>
-    simp [bound, ← and_assoc, eq_comm]
+/-- Convert IEEE 754 binary64 seconds to a Rust Duration, expressed in nanoseconds. -/
+def binary64DurationNanos (bits : Nat) : Option Nat :=
+  let magnitude := bits % 2 ^ 63
+  let exponent := magnitude / 2 ^ 52
+  if 2 ^ 64 ≤ bits ∨ (2 ^ 63 ≤ bits ∧ magnitude ≠ 0) ∨ 1023 + 64 ≤ exponent then none
+  -- With an unbiased exponent below -31, the value is less than half a nanosecond.
+  else if exponent < 1023 - 31 then some 0
+  else
+    let significand := 2 ^ 52 + magnitude % 2 ^ 52
+    let scaled := significand * 1000000000
+    if 1023 + 52 ≤ exponent then some (scaled * 2 ^ (exponent - (1023 + 52)))
+    else some (roundToEven scaled (2 ^ (1023 + 52 - exponent)))
+
+example : binary64DurationNanos 0x3F50000000000000 = some 976562 := by decide
+example : binary64DurationNanos 0x3F68000000000000 = some 2929688 := by decide
+example : binary64DurationNanos 0x3E19C511DC3A41DF = some 1 := by decide
+
+/-- Observations of serde_json's Number accessors, before any time conversion. -/
+structure NumericDateInput where
+  integerSeconds : Option Nat
+  floatBits : Option Nat
+  deriving FromJson
+
+def NumericDateInput.durationNanos (number : NumericDateInput) : Option Nat :=
+  (number.integerSeconds.map (1000000000 * ·)).or (number.floatBits.bind binary64DurationNanos)
+
+/-- Parameters for checked addition to the Unix epoch on the target. -/
+structure DateTarget where
+  maxNanos : Nat
+  resolutionNanos : Nat
+
+def DateTarget.checkedAdd (target : DateTarget) (nanos : Nat) : Option Int :=
+  if nanos ≤ target.maxNanos then some ((nanos / target.resolutionNanos * target.resolutionNanos : Nat) : Int)
+  else none
+
+def readNumericDate (target : DateTarget) (number : Option NumericDateInput) : Option Int := do
+  let number ← number
+  let nanos ← number.durationNanos
+  target.checkedAdd nanos
 
 structure Claims where
   value : Json
@@ -33,26 +69,32 @@ structure Claims where
   audience : Option (List String)
 
 /-- Read the JWT Claims Set after JSON parsing, including its registered claim types. -/
-def Claims.read (maxDateNanos : Nat) (obj : Json) : Option Claims := do
+def Claims.read (target : DateTarget) (dateInput : String → Option NumericDateInput)
+    (obj : Json) : Option Claims := do
   let _ ← obj.getObj?.toOption
   let text := fun v : Json => v.getStr?.toOption
   let _ ← optionalField obj "iss" text
   let _ ← optionalField obj "sub" text
   let _ ← optionalField obj "jti" text
-  let date := readNumericDate maxDateNanos
-  return ⟨obj, ← optionalField obj "nbf" date, ← optionalField obj "exp" date,
-    ← optionalField obj "iat" date, ← optionalField obj "aud" audienceList⟩
+  let date := fun (key : String) (value : Json) => do
+    let _ ← value.getNum?.toOption
+    readNumericDate target (dateInput key)
+  return ⟨obj, ← optionalField obj "nbf" (date "nbf"), ← optionalField obj "exp" (date "exp"),
+    ← optionalField obj "iat" (date "iat"), ← optionalField obj "aud" audienceList⟩
 
-def decodeClaims (maxDateNanos : Nat) (bytes : ByteArray) : Option Claims :=
-  jsonBytes bytes >>= Claims.read maxDateNanos
+def decodeClaims (target : DateTarget) (dateInput : String → Option NumericDateInput)
+    (bytes : ByteArray) : Option Claims :=
+  jsonBytes bytes >>= Claims.read target dateInput
 
-def decodeSignedJwt (maxDateNanos : Nat) (wire : String) (policy : VerificationPolicy)
+def decodeSignedJwt (target : DateTarget) (dateInput : String → Option NumericDateInput)
+    (wire : String) (policy : VerificationPolicy)
     (verify : String → ByteArray → Bool) : Option Claims :=
-  verifyJws wire policy true verify >>= decodeClaims maxDateNanos
+  verifyJws wire policy true verify >>= decodeClaims target dateInput
 
-def decodeEncryptedJwt (maxDateNanos : Nat) (wire : String) (policy : DecryptionPolicy)
+def decodeEncryptedJwt (target : DateTarget) (dateInput : String → Option NumericDateInput)
+    (wire : String) (policy : DecryptionPolicy)
     (openPacket : PreparedJwe → Option ByteArray) : Option Claims :=
-  decryptJwe wire policy openPacket >>= decodeClaims maxDateNanos
+  decryptJwe wire policy openPacket >>= decodeClaims target dateInput
 
 structure TimePolicy where
   base : Int

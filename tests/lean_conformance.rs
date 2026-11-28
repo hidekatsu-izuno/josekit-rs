@@ -19,6 +19,7 @@ mod compact_flow;
 
 const SIGNING_KEY: &[u8] = &[0x42; 32];
 const ENCRYPTION_KEY: &[u8] = &[0x51; 32];
+const FRACTIONAL_CLAIMS: &[u8] = br#"{"iat":0.0000000015}"#;
 
 fn observe(cases: &mut Vec<Value>, name: impl Into<String>, mut input: Value, actual: Value) {
     input["name"] = json!(name.into());
@@ -43,7 +44,8 @@ fn public_api_matches_lean_spec() -> Result<()> {
     external_vectors(&mut cases)?;
     validate_claims(&mut cases);
     let max_date_nanos = max_numeric_date_nanos();
-    numeric_dates(&mut cases, max_date_nanos);
+    numeric_dates(&mut cases, max_date_nanos)?;
+    binary64_durations(&mut cases);
     typed_numeric_dates(&mut cases, max_date_nanos)?;
     context_equality(&mut cases);
     boxed_equality(&mut cases)?;
@@ -52,6 +54,7 @@ fn public_api_matches_lean_spec() -> Result<()> {
 
     let input = serde_json::to_vec(&json!({
         "maxDateNanos": max_date_nanos.to_string(),
+        "dateResolutionNanos": numeric_date_resolution_nanos(),
         "cases": cases,
     }))?;
     let mut child = Command::new(checker).stdin(Stdio::piped()).spawn()?;
@@ -86,7 +89,45 @@ fn max_numeric_date_nanos() -> u128 {
     lower
 }
 
-fn numeric_dates(cases: &mut Vec<Value>, max_date_nanos: u128) {
+fn numeric_date_resolution_nanos() -> u64 {
+    // SystemTime uses nanoseconds on Unix and 100 ns ticks on Windows.
+    let epoch = SystemTime::UNIX_EPOCH;
+    (1..=100)
+        .find(|&nanos| epoch + Duration::from_nanos(nanos) != epoch)
+        .expect("expected SystemTime resolution of at most 100 ns")
+}
+
+fn numeric_date_input(value: &Value) -> Value {
+    match value.as_number() {
+        Some(number) => json!({
+            "integerSeconds": number.as_u64(),
+            "floatBits": number.as_f64().map(f64::to_bits),
+        }),
+        None => Value::Null,
+    }
+}
+
+fn date_inputs(claims: &Value) -> Value {
+    json!({
+        "exp": numeric_date_input(&claims["exp"]),
+        "nbf": numeric_date_input(&claims["nbf"]),
+        "iat": numeric_date_input(&claims["iat"]),
+    })
+}
+
+fn date_inputs_from_bytes(bytes: &[u8]) -> Value {
+    date_inputs(&serde_json::from_slice(bytes).unwrap_or(Value::Null))
+}
+
+fn signed_date_inputs(wire: &str) -> Value {
+    let payload = wire
+        .split('.')
+        .nth(1)
+        .and_then(|segment| URL_SAFE_NO_PAD.decode(segment).ok());
+    date_inputs_from_bytes(payload.as_deref().unwrap_or_default())
+}
+
+fn numeric_dates(cases: &mut Vec<Value>, max_date_nanos: u128) -> Result<()> {
     let last_second = (max_date_nanos / 1_000_000_000) as u64;
     let mut values = vec![
         json!(0),
@@ -100,6 +141,21 @@ fn numeric_dates(cases: &mut Vec<Value>, max_date_nanos: u128) {
     ];
     if let Some(second) = last_second.checked_add(1) {
         values.push(json!(second));
+    }
+    for text in [
+        "0.000000000499",
+        "0.000000000501",
+        "0.0000000015",
+        "0.0009765625",
+        "0.0029296875",
+        "0.999999999501",
+        "-0.0",
+        "5e-324",
+        "-5e-324",
+        "9007199254740993.0",
+        "18446744073709551616.0",
+    ] {
+        values.push(serde_json::from_str(text)?);
     }
     let getters = [
         (
@@ -124,9 +180,51 @@ fn numeric_dates(cases: &mut Vec<Value>, max_date_nanos: u128) {
             observe(
                 cases,
                 format!("NumericDate {field}={value}"),
-                json!({"kind":"numericDate","value":value}),
+                json!({"kind":"numericDate","dateInput":numeric_date_input(value)}),
                 json!(actual),
             );
+        }
+    }
+    Ok(())
+}
+
+fn binary64_durations(cases: &mut Vec<Value>) {
+    let mut record = |bits| {
+        let actual = Duration::try_from_secs_f64(f64::from_bits(bits))
+            .ok()
+            .map(|duration| duration.as_nanos().to_string());
+        observe(
+            cases,
+            format!("Duration from binary64 bits 0x{bits:016x}"),
+            json!({"kind":"binary64Duration","bits":bits}),
+            json!(actual),
+        );
+    };
+    for value in [
+        0.0,
+        -0.0,
+        f64::from_bits(1),
+        f64::from_bits((1 << 63) | 1),
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+        2f64.powi(64),
+        0.0009765625,
+        0.0029296875,
+        0.0000000005,
+        0.0000000015,
+        0.9999999995,
+    ] {
+        for bits in (value.to_bits().saturating_sub(1))..=value.to_bits().saturating_add(1) {
+            record(bits);
+        }
+    }
+    // Sample each exponent that can produce nonzero, representable durations.
+    let mut state = 0u64;
+    for exponent in 992..1087 {
+        for _ in 0..4 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            record((exponent << 52) | (state >> 12));
         }
     }
 }
@@ -336,6 +434,7 @@ fn replace_part(wire: &str, index: usize, replacement: &str) -> String {
 fn compact_jws(cases: &mut Vec<Value>) -> Result<()> {
     let payload = br#"{"sub":"reader"}"#;
     let normal = sign(payload, json!({"kid":"primary"}), SIGNING_KEY)?;
+    let fractional = sign(FRACTIONAL_CLAIMS, json!({}), SIGNING_KEY)?;
     let without_kid = sign(payload, json!({}), SIGNING_KEY)?;
     let other_key = sign(payload, json!({"kid":"primary"}), &[0x61; 32])?;
     let empty = sign(b"", json!({}), SIGNING_KEY)?;
@@ -416,6 +515,7 @@ fn compact_jws(cases: &mut Vec<Value>) -> Result<()> {
             cases,
             format!("{} {name}", if is_jwt { "JWT" } else { "JWS" }),
             json!({"kind":"jws", "wire":wire, "reference":reference, "jwt":is_jwt,
+                "dateInputs":signed_date_inputs(reference),
                 "policy":{"alg":alg, "kid":kid, "critical":critical}}),
             actual,
         );
@@ -486,6 +586,15 @@ fn compact_jws(cases: &mut Vec<Value>) -> Result<()> {
 
     record("signed", &normal, &normal, "HS256", None, &[], true)?;
     record(
+        "fractional NumericDate",
+        &fractional,
+        &fractional,
+        "HS256",
+        None,
+        &[],
+        true,
+    )?;
+    record(
         "plain header with b64 registered",
         &normal,
         &normal,
@@ -541,6 +650,7 @@ fn encrypt(payload: &[u8], claims: Value) -> Result<String> {
 fn compact_jwe(cases: &mut Vec<Value>) -> Result<()> {
     let payload = br#"{"iss":"issuer"}"#;
     let normal = encrypt(payload, json!({"enc":"A256GCM","kid":"primary"}))?;
+    let fractional = encrypt(FRACTIONAL_CLAIMS, json!({"enc":"A256GCM"}))?;
     let no_kid = encrypt(payload, json!({"enc":"A256GCM"}))?;
     let cbc = encrypt(b"", json!({"enc":"A128CBC-HS256","zip":"DEF"}))?;
     let critical = encrypt(
@@ -587,6 +697,7 @@ fn compact_jwe(cases: &mut Vec<Value>) -> Result<()> {
             cases,
             format!("{} {name}", if is_jwt { "JWT/JWE" } else { "JWE" }),
             json!({"kind":"jwe", "wire":wire, "reference":reference, "plaintext":plaintext,
+                "dateInputs":date_inputs_from_bytes(plaintext.unwrap_or_default()),
                 "jwt":is_jwt, "policy":{"alg":"dir", "kid":kid, "critical":options}}),
             actual,
         );
@@ -700,6 +811,16 @@ fn compact_jwe(cases: &mut Vec<Value>) -> Result<()> {
         &normal,
         &normal,
         Some(payload),
+        None,
+        &[],
+        true,
+        false,
+    )?;
+    record(
+        "encrypted fractional NumericDate",
+        &fractional,
+        &fractional,
+        Some(FRACTIONAL_CLAIMS),
         None,
         &[],
         true,
@@ -1042,7 +1163,7 @@ fn external_vectors(cases: &mut Vec<Value>) -> Result<()> {
     observe(
         cases,
         "external HS256 JWT",
-        json!({"kind":"jws", "wire":wire,
+        json!({"kind":"jws", "wire":wire, "dateInputs":signed_date_inputs(wire),
         "reference":wire, "jwt":true, "policy":{"alg":"HS256","kid":null,"critical":[]}}),
         json!(actual),
     );
@@ -1059,6 +1180,7 @@ fn external_vectors(cases: &mut Vec<Value>) -> Result<()> {
         "external dir A256GCM DEF JWT",
         json!({"kind":"jwe", "wire":wire,
         "reference":wire, "jwt":true, "plaintext":plaintext,
+        "dateInputs":date_inputs_from_bytes(plaintext),
         "policy":{"alg":"dir","kid":null,"critical":[]}}),
         json!(actual),
     );
@@ -1082,7 +1204,7 @@ fn validate_claims(cases: &mut Vec<Value>) {
         observe(
             cases,
             name,
-            json!({"kind":"claims", "claims":claims, "policy":{
+            json!({"kind":"claims", "claims":claims, "dateInputs":date_inputs(&claims), "policy":{
                 "base":10_000_000_000u64, "minIssued":3_000_000_000u64, "maxIssued":7_000_000_000u64,
                 "audience":"reader", "required":{"iss":"issuer","custom":{"scope":["read"]}}
             }}),
@@ -1117,6 +1239,8 @@ fn validate_claims(cases: &mut Vec<Value>) {
         ("iss", json!(1)),
         ("exp", json!(-1)),
         ("exp", json!(1e100)),
+        ("exp", json!(10.000_000_000_4)),
+        ("exp", json!(10.000_000_100_6)),
         ("custom", json!({"scope":["write"]})),
         ("custom", Value::Null),
     ] {
