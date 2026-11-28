@@ -2,6 +2,7 @@ use std::fmt::Debug;
 
 use crate::JoseError;
 
+/// A JWS algorithm. Boxed algorithms compare equal by their `alg` name.
 pub trait JwsAlgorithm: Debug + Send + Sync {
     /// Return the "alg" (algorithm) header parameter value of JWS.
     fn name(&self) -> &str;
@@ -11,7 +12,7 @@ pub trait JwsAlgorithm: Debug + Send + Sync {
 
 impl PartialEq for Box<dyn JwsAlgorithm> {
     fn eq(&self, other: &Self) -> bool {
-        self == other
+        self.name() == other.name()
     }
 }
 

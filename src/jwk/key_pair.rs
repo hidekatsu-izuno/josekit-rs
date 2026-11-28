@@ -2,6 +2,7 @@ use std::fmt::Debug;
 
 use crate::jwk::Jwk;
 
+/// A key pair. Boxed pairs compare by algorithm, key ID, and public DER bytes.
 pub trait KeyPair: Debug + Send + Sync {
     /// Return the applicatable algorithm.
     fn algorithm(&self) -> Option<&str>;
@@ -22,7 +23,9 @@ pub trait KeyPair: Debug + Send + Sync {
 
 impl PartialEq for Box<dyn KeyPair> {
     fn eq(&self, other: &Self) -> bool {
-        self == other
+        self.algorithm() == other.algorithm()
+            && self.key_id() == other.key_id()
+            && self.to_der_public_key() == other.to_der_public_key()
     }
 }
 

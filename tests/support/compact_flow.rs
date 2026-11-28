@@ -5,9 +5,10 @@ use std::sync::{Arc, Mutex};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use josekit::jwe::{
-    JweAlgorithm, JweCompression, JweContentEncryption, JweContext, JweDecrypter, JweHeader, A128KW,
+    Dir, JweAlgorithm, JweCompression, JweContentEncryption, JweContext, JweDecrypter, JweHeader,
+    A128KW,
 };
-use josekit::jws::{JwsAlgorithm, JwsContext, JwsVerifier, HS256};
+use josekit::jws::{JwsAlgorithm, JwsContext, JwsHeader, JwsSigner, JwsVerifier, HS256};
 use josekit::{JoseError, Value};
 use serde_json::json;
 
@@ -114,7 +115,9 @@ impl JweDecrypter for Unwrapper {
 #[derive(Clone, Debug)]
 struct Authenticator {
     calls: Calls,
-    plaintext: Option<Vec<u8>>,
+    output: Option<Vec<u8>>,
+    iv_len: usize,
+    tag: Option<Vec<u8>>,
 }
 
 impl JweContentEncryption for Authenticator {
@@ -127,17 +130,21 @@ impl JweContentEncryption for Authenticator {
     }
 
     fn iv_len(&self) -> usize {
-        1
+        self.iv_len
     }
 
     fn encrypt(
         &self,
-        _: &[u8],
-        _: Option<&[u8]>,
-        _: &[u8],
-        _: &[u8],
+        key: &[u8],
+        iv: Option<&[u8]>,
+        plaintext: &[u8],
+        aad: &[u8],
     ) -> Result<(Vec<u8>, Option<Vec<u8>>), JoseError> {
-        unreachable!("decryption trace")
+        record(&self.calls, json!(["encrypt", key, iv, plaintext, aad]));
+        self.output
+            .clone()
+            .map(|bytes| (bytes, self.tag.clone()))
+            .ok_or_else(rejected)
     }
 
     fn decrypt(
@@ -152,7 +159,7 @@ impl JweContentEncryption for Authenticator {
             &self.calls,
             json!(["authenticate", key, iv, ciphertext, aad, tag]),
         );
-        self.plaintext.clone().ok_or_else(rejected)
+        self.output.clone().ok_or_else(rejected)
     }
 
     fn box_clone(&self) -> Box<dyn JweContentEncryption> {
@@ -233,7 +240,9 @@ fn jwe_cases(cases: &mut Vec<Value>) {
         let mut context = JweContext::new();
         context.add_content_encryption(Box::new(Authenticator {
             calls: calls.clone(),
-            plaintext: plaintext.map(<[u8]>::to_vec),
+            output: plaintext.map(<[u8]>::to_vec),
+            iv_len: 1,
+            tag: None,
         }));
         context.add_compression(Box::new(Compression {
             calls: calls.clone(),
@@ -259,7 +268,145 @@ fn jwe_cases(cases: &mut Vec<Value>) {
     }
 }
 
-pub(super) fn collect(cases: &mut Vec<Value>) {
+#[derive(Clone, Debug)]
+struct Signer {
+    calls: Calls,
+    accepts: bool,
+}
+
+impl JwsSigner for Signer {
+    fn algorithm(&self) -> &dyn JwsAlgorithm {
+        &HS256
+    }
+
+    fn key_id(&self) -> Option<&str> {
+        None
+    }
+
+    fn signature_len(&self) -> usize {
+        1
+    }
+
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, JoseError> {
+        record(&self.calls, json!(["sign", message]));
+        self.accepts.then(|| vec![42]).ok_or_else(rejected)
+    }
+
+    fn box_clone(&self) -> Box<dyn JwsSigner> {
+        Box::new(self.clone())
+    }
+}
+
+fn write_cases(cases: &mut Vec<Value>) -> anyhow::Result<()> {
+    for (name, b64, payload, segment, accepts) in [
+        ("encoded payload", true, &[0, 255][..], Some("AP8"), true),
+        ("raw payload", false, "あ".as_bytes(), Some("あ"), true),
+        ("raw dot", false, &b"a.b"[..], None, true),
+        ("raw invalid UTF-8", false, &[255][..], None, true),
+        ("signer rejects", true, &[0, 255][..], Some("AP8"), false),
+    ] {
+        let mut header = JwsHeader::new();
+        let protected = if b64 {
+            br#"{"alg":"HS256"}"#.as_slice()
+        } else {
+            header.set_critical(&vec!["b64"]);
+            header.set_base64url_encode_payload(false);
+            br#"{"crit":["b64"],"b64":false,"alg":"HS256"}"#.as_slice()
+        };
+        let signer = Signer {
+            calls: Calls::default(),
+            accepts,
+        };
+        let wire = JwsContext::new()
+            .serialize_compact(payload, &header, &signer)
+            .ok();
+        observe(
+            cases,
+            format!("Compact JWS writer {name}"),
+            json!({"kind":"jwsWrite", "protected":URL_SAFE_NO_PAD.encode(protected), "segment":segment,
+                "signature":accepts.then_some("Kg")}),
+            json!({"calls":*signer.calls.lock().expect("trace lock"),"wire":wire}),
+        );
+    }
+
+    let key = [5u8, 6];
+    let payload = b"message";
+    let encrypter = Dir.encrypter_from_bytes(key)?;
+    for (name, output) in [
+        ("empty ciphertext", Some(Vec::new())),
+        ("ciphertext", Some(vec![3])),
+        ("encrypter rejects", None),
+    ] {
+        let calls = Calls::default();
+        let mut context = JweContext::new();
+        context.add_content_encryption(Box::new(Authenticator {
+            calls: calls.clone(),
+            output: output.clone(),
+            iv_len: 0,
+            tag: Some(vec![4]),
+        }));
+        let mut header = JweHeader::new();
+        header.set_content_encryption("TRACE");
+        let wire = context.serialize_compact(payload, &header, &encrypter).ok();
+        observe(
+            cases,
+            format!("Compact JWE writer {name}"),
+            json!({"kind":"jweWrite", "protected":URL_SAFE_NO_PAD.encode(br#"{"enc":"TRACE","alg":"dir"}"#),
+                "key":key,"plaintext":payload,"ciphertext":output.map(|bytes| URL_SAFE_NO_PAD.encode(bytes))}),
+            json!({"calls":*calls.lock().expect("trace lock"),"wire":wire}),
+        );
+    }
+    Ok(())
+}
+
+fn json_jwe_callback_round_trip(cases: &mut Vec<Value>) -> anyhow::Result<()> {
+    let key = [5u8, 6];
+    let encrypter = Dir.encrypter_from_bytes(key)?;
+    let decrypter = Dir.decrypter_from_bytes(key)?;
+    let mut header = JweHeader::new();
+    header.set_algorithm("dir");
+    header.set_content_encryption("TRACE");
+    let aad = b"outside";
+    for tag in [None, Some(Vec::new())] {
+        for general in [false, true] {
+            let calls = Calls::default();
+            let mut context = JweContext::new();
+            context.add_content_encryption(Box::new(Authenticator {
+                calls: calls.clone(),
+                output: Some(Vec::new()),
+                iv_len: 0,
+                tag: tag.clone(),
+            }));
+            let wire = if general {
+                context.serialize_general_json(
+                    b"",
+                    None,
+                    &[(Some(&header), &encrypter)],
+                    Some(aad),
+                )?
+            } else {
+                context.serialize_flattened_json(b"", None, Some(&header), Some(aad), &encrypter)?
+            };
+            let actual = context.deserialize_json(&wire, &decrypter)?.0;
+            let document: Value = serde_json::from_str(&wire)?;
+            assert!(document.get("protected").is_none());
+            assert!(document.get("iv").is_none());
+            assert!(document.get("tag").is_none());
+            observe(
+                cases,
+                format!("JSON JWE callback round trip general={general} tag={tag:?}"),
+                json!({"kind":"jsonJweRoundTripCalls","key":key,
+                    "aad":URL_SAFE_NO_PAD.encode(aad),"wire":document}),
+                outcome(&calls, Some(actual)),
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn collect(cases: &mut Vec<Value>) -> anyhow::Result<()> {
     jws_cases(cases);
     jwe_cases(cases);
+    write_cases(cases)?;
+    json_jwe_callback_round_trip(cases)
 }

@@ -4,7 +4,7 @@ use std::fmt::Debug;
 use crate::jwe::{JweContentEncryption, JweHeader};
 use crate::JoseError;
 
-/// Represent a algorithm of JWE alg header claim.
+/// A JWE key-management algorithm. Boxed algorithms compare equal by their `alg` name.
 pub trait JweAlgorithm: Debug + Send + Sync {
     /// Return the "alg" (algorithm) header parameter value of JWE.
     fn name(&self) -> &str;
@@ -14,7 +14,7 @@ pub trait JweAlgorithm: Debug + Send + Sync {
 
 impl PartialEq for Box<dyn JweAlgorithm> {
     fn eq(&self, other: &Self) -> bool {
-        self == other
+        self.name() == other.name()
     }
 }
 

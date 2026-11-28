@@ -21,7 +21,18 @@ def ofParts : List String → Option Compact
   | _ => none
 
 def parse (wire : String) : Option Compact :=
-  ofParts (wire.splitOn ".")
+  ofParts ((wire.toList.splitOn '.').map String.ofList)
+
+def render (token : Compact) : String := ".".intercalate token.parts
+
+theorem render_jws (header payload signature : String) :
+    render (.jws header payload signature) = header ++ "." ++ payload ++ "." ++ signature := by
+  simp [render, parts, String.append_assoc]
+
+theorem render_jwe (header key iv ciphertext tag : String) :
+    render (.jwe header key iv ciphertext tag) =
+      header ++ "." ++ key ++ "." ++ iv ++ "." ++ ciphertext ++ "." ++ tag := by
+  simp [render, parts, String.append_assoc]
 
 @[simp] theorem ofParts_parts (token : Compact) : ofParts token.parts = some token := by
   cases token <;> rfl
@@ -35,8 +46,21 @@ theorem parts_of_success {segments : List String} {token : Compact}
   split at h <;> cases h <;> rfl
 
 theorem parse_parts {wire : String} {token : Compact} (h : parse wire = some token) :
-    token.parts = wire.splitOn "." :=
+    token.parts = (wire.toList.splitOn '.').map String.ofList :=
   parts_of_success h
+
+theorem parse_render (token : Compact) (noDots : ∀ part ∈ token.parts, '.' ∉ part.toList) :
+    parse token.render = some token := by
+  have nonempty : token.parts.map String.toList ≠ [] := by cases token <;> simp [parts]
+  have members : ∀ chars ∈ token.parts.map String.toList, '.' ∉ chars := by
+    intro chars mem
+    obtain ⟨part, found, rfl⟩ := List.mem_map.mp mem
+    exact noDots part found
+  unfold parse render
+  rw [String.toList_intercalate, show ".".toList = ['.'] by decide,
+    List.splitOn_intercalate '.' members nonempty, List.map_map]
+  have inverse : String.ofList ∘ String.toList = id := funext fun _ => String.ofList_toList
+  simp [inverse]
 
 end Compact
 

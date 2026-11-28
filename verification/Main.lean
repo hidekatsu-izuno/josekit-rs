@@ -109,6 +109,23 @@ private def expected (maxDateNanos : Nat) (input : Json) : Except String Json :=
     let result := CompactFlow.jwe header key iv ciphertext tag keySize (fun _ => cek)
       (fun _ _ _ _ _ => plaintext) (if zip then some (fun _ => decompressed) else none)
     return outcome (result.calls.map jweCallJson) result.payload
+  | "jwsWrite" =>
+    let protectedHeader : String ← field input "protected"
+    let segment : Option String ← field input "segment"
+    let signature : Option String ← field input "signature"
+    let calls := segment.toList.map fun payload =>
+      toJson [toJson "sign", bytesJson (protectedHeader ++ "." ++ payload).toUTF8]
+    let wire := segment.bind fun payload => signature.map fun sig =>
+      (Compact.jws protectedHeader payload sig).render
+    return Json.mkObj [("calls", toJson calls), ("wire", toJson wire)]
+  | "jweWrite" =>
+    let protectedHeader : String ← field input "protected"
+    let key : Json ← field input "key"
+    let plaintext : Json ← field input "plaintext"
+    let ciphertext : Option String ← field input "ciphertext"
+    let calls := [toJson [toJson "encrypt", key, Json.null, plaintext, bytesJson protectedHeader.toUTF8]]
+    let wire := ciphertext.map fun content => (Compact.jwe protectedHeader "" "" content "BA").render
+    return Json.mkObj [("calls", toJson calls), ("wire", toJson wire)]
   | "jsonJws" =>
     let wire ← field input "wire"
     let reference ← field input "reference"
@@ -148,9 +165,54 @@ private def expected (maxDateNanos : Nat) (input : Json) : Except String Json :=
     return Json.mkObj [("aad", toJson (aad.filter (!·.isEmpty))),
       ("recipientHeader", toJson header), ("encryptedKey", toJson key),
       ("emptyCiphertext", toJson empty)]
+  | "jsonJwsSelected" =>
+    let wire : Json ← field input "wire"
+    let kid : String ← field input "kid"
+    let original : Array Nat ← field input "plaintext"
+    let payload := do
+      let (segment, candidates) ← JsonRoundTrip.readJwsWire wire
+      let (selected, raw) ← JsonRoundTrip.selectJws (fun candidate => do
+        let header ← Header.decode false candidate.protectedSegment
+        return if header.kid == some kid then
+          some (header.crit.contains "b64" && header.b64 == some false) else none) candidates
+      let header ← Header.decode false selected.protectedSegment
+      let bytes ← if raw then some segment.toUTF8 else base64url segment
+      if bytesJson bytes == toJson original then some (bytes, header.kid) else none
+    return toJson (payload.map fun (bytes, found) => [bytesJson bytes, toJson found])
+  | "jsonJweSelected" =>
+    let wire : Json ← field input "wire"
+    let kid : String ← field input "kid"
+    let original : Array Nat ← field input "plaintext"
+    let payload := do
+      let (shared, candidates) ← JsonRoundTrip.readJweWire wire
+      let fieldKid (candidate : JsonRoundTrip.JweMember) :=
+        candidate.header.bind (fun h => (h.getObjVal? "kid").toOption >>= text)
+      let chosen ← (candidates.find? (fun candidate => fieldKid candidate == some kid)).orElse
+        (fun _ => candidates.find? (fun candidate => (fieldKid candidate).isNone))
+      let _ ← JsonRoundTrip.decodePacket base64url shared chosen
+      return [toJson original, toJson (fieldKid chosen)]
+    return toJson payload
+  | "jsonJweRoundTripCalls" =>
+    let wire : Json ← field input "wire"
+    let key : Json ← field input "key"
+    let aad : String ← field input "aad"
+    let some (shared, candidates) := JsonRoundTrip.readJweWire wire
+      | throw "JWE envelope could not be read"
+    let some packet := candidates.head?.bind (JsonRoundTrip.decodePacket base64url shared)
+      | throw "JWE packet could not be read"
+    let expectedAad := (jsonAad none (some aad)).toUTF8
+    if packet.aad.data != expectedAad.data then throw "JWE AAD changed during the round trip"
+    return outcome [toJson [toJson "encrypt", key, .null, bytesJson ByteArray.empty, bytesJson expectedAad],
+      toJson [toJson "authenticate", key, toJson (packet.iv.map bytesJson),
+        bytesJson packet.ciphertext, bytesJson expectedAad, toJson (packet.tag.map bytesJson)]]
+      (some ByteArray.empty)
   | "contextEquality" =>
     let left : Array Bool ← field input "left"
     let right : Array Bool ← field input "right"
+    return toJson (left == right)
+  | "identityEquality" =>
+    let left : Json ← field input "left"
+    let right : Json ← field input "right"
     return toJson (left == right)
   | "jwk" =>
     let value : Json ← field input "value"

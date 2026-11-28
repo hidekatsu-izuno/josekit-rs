@@ -7,9 +7,9 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{bail, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use josekit::jwe::{self, Dir, JweContext, JweHeader, JweHeaderSet, A128KW};
-use josekit::jwk::{Jwk, JwkSet};
-use josekit::jws::{self, JwsContext, JwsHeader, JwsHeaderSet, HS256};
+use josekit::jwe::{self, Dir, JweAlgorithm, JweContext, JweHeader, JweHeaderSet, A128KW};
+use josekit::jwk::{alg::ed::EdKeyPair, Jwk, JwkSet, KeyPair};
+use josekit::jws::{self, JwsAlgorithm, JwsContext, JwsHeader, JwsHeaderSet, HS256, HS512};
 use josekit::jwt::{self, JwtContext, JwtPayload, JwtPayloadValidator};
 use josekit::Value;
 use serde_json::json;
@@ -38,13 +38,15 @@ fn public_api_matches_lean_spec() -> Result<()> {
     compact_jwe(&mut cases)?;
     json_serializations(&mut cases)?;
     json_jwe_members(&mut cases)?;
-    compact_flow::collect(&mut cases);
+    json_round_trip_boundaries(&mut cases)?;
+    compact_flow::collect(&mut cases)?;
     external_vectors(&mut cases)?;
     validate_claims(&mut cases);
     let max_date_nanos = max_numeric_date_nanos();
     numeric_dates(&mut cases, max_date_nanos);
     typed_numeric_dates(&mut cases, max_date_nanos)?;
     context_equality(&mut cases);
+    boxed_equality(&mut cases)?;
     base64url_cases(&mut cases)?;
     jwk_sets(&mut cases)?;
 
@@ -206,6 +208,64 @@ fn context_equality(cases: &mut Vec<Value>) {
             json!(default == *changed),
         );
     }
+}
+
+fn boxed_equality(cases: &mut Vec<Value>) -> Result<()> {
+    let jws = HS256.box_clone();
+    let jwe = Dir.box_clone();
+    for (name, left, right, actual) in [
+        ("same JWS algorithm", "HS256", "HS256", jws == jws.clone()),
+        (
+            "different JWS algorithm",
+            "HS256",
+            "HS512",
+            jws == HS512.box_clone(),
+        ),
+        ("same JWE algorithm", "dir", "dir", jwe == jwe.clone()),
+        (
+            "different JWE algorithm",
+            "dir",
+            "A128KW",
+            jwe == A128KW.box_clone(),
+        ),
+    ] {
+        observe(
+            cases,
+            name,
+            json!({"kind":"identityEquality","left":left,"right":right}),
+            json!(actual),
+        );
+    }
+
+    let key = EdKeyPair::generate(josekit::jwk::Ed25519)?;
+    let mut different_id = key.clone();
+    different_id.set_key_id(Some("different"));
+    let mut different_algorithm = key.clone();
+    different_algorithm.set_algorithm(Some("EdDSA"));
+    let different_key = EdKeyPair::generate(josekit::jwk::Ed25519)?;
+    let original = key.box_clone();
+    let identity =
+        |pair: &dyn KeyPair| json!([pair.algorithm(), pair.key_id(), pair.to_der_public_key()]);
+    for (name, other) in [
+        ("cloned key pair", original.clone()),
+        ("key pair with different key ID", different_id.box_clone()),
+        (
+            "key pair with different algorithm",
+            different_algorithm.box_clone(),
+        ),
+        (
+            "key pair with different public key",
+            different_key.box_clone(),
+        ),
+    ] {
+        observe(
+            cases,
+            name,
+            json!({"kind":"identityEquality","left":identity(&*original),"right":identity(&*other)}),
+            json!(original == other),
+        );
+    }
+    Ok(())
 }
 
 fn malformed_shapes() -> [(&'static str, &'static str); 8] {
@@ -893,6 +953,82 @@ fn json_jwe_members(cases: &mut Vec<Value>) -> Result<()> {
         true,
         false,
     )?;
+    Ok(())
+}
+
+fn json_round_trip_boundaries(cases: &mut Vec<Value>) -> Result<()> {
+    let payload = "quote \" and line\nあ".as_bytes();
+    let signer = HS256.signer_from_bytes(SIGNING_KEY)?;
+    let verifier = HS256.verifier_from_bytes(SIGNING_KEY)?;
+    let other = HS256.signer_from_bytes(ENCRYPTION_KEY)?;
+    let mut skipped = JwsHeaderSet::new();
+    skipped.set_key_id("skip", true);
+    let mut selected = JwsHeaderSet::new();
+    selected.set_key_id("match", true);
+    assert!(jws::serialize_general_json(payload, &[]).is_err());
+    for raw in [false, true] {
+        let mut context = JwsContext::new();
+        if raw {
+            context.add_acceptable_critical("b64");
+            for header in [&mut skipped, &mut selected] {
+                header.set_critical(&vec!["b64"]);
+                header.set_base64url_encode_payload(false);
+            }
+        }
+        let flattened = context.serialize_flattened_json(payload, &selected, &signer)?;
+        let general =
+            context.serialize_general_json(payload, &[(&skipped, &other), (&selected, &signer)])?;
+        for (name, wire) in [("flattened", flattened), ("general", general)] {
+            let (actual, header) =
+                context.deserialize_json_with_selector(&wire, |header| {
+                    Ok((header.key_id() == Some("match"))
+                        .then_some(&verifier as &dyn jws::JwsVerifier))
+                })?;
+            observe(
+                cases,
+                format!("JSON JWS {name} round trip raw={raw}"),
+                json!({"kind":"jsonJwsSelected","wire":serde_json::from_str::<Value>(&wire)?,
+                    "kid":"match","plaintext":payload}),
+                json!([actual, header.key_id()]),
+            );
+        }
+    }
+
+    let encrypter = Dir.encrypter_from_bytes(ENCRYPTION_KEY)?;
+    let mut decrypter = Dir.decrypter_from_bytes(ENCRYPTION_KEY)?;
+    decrypter.set_key_id("match");
+    let mut without_kid = JweHeader::new();
+    without_kid.set_content_encryption("A256GCM");
+    without_kid.set_algorithm("dir");
+    let mut with_kid = without_kid.clone();
+    with_kid.set_key_id("match");
+    for aad in [Some(&b"outside"[..]), Some(&b""[..]), None] {
+        let flattened =
+            jwe::serialize_flattened_json(payload, None, Some(&without_kid), aad, &encrypter)?;
+        let general = jwe::serialize_general_json(
+            payload,
+            None,
+            &[
+                (Some(&without_kid), &encrypter),
+                (Some(&with_kid), &encrypter),
+            ],
+            aad,
+        )?;
+        for (name, wire) in [
+            ("flattened fallback", flattened),
+            ("general explicit", general),
+        ] {
+            let (actual, header) = jwe::deserialize_json(&wire, &decrypter)?;
+            let wire: Value = serde_json::from_str(&wire)?;
+            assert!(wire.get("protected").is_none());
+            observe(
+                cases,
+                format!("JSON JWE {name} round trip AAD={aad:?}"),
+                json!({"kind":"jsonJweSelected","wire":wire,"kid":"match","plaintext":payload}),
+                json!([actual, header.key_id()]),
+            );
+        }
+    }
     Ok(())
 }
 

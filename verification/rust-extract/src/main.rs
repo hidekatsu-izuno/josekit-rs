@@ -6,6 +6,9 @@ use syn::{
     Block, Expr, ImplItem, ImplItemFn, Item, Stmt,
 };
 
+mod compact_write;
+mod construction;
+mod json_roundtrip;
 mod regressions;
 
 type Check<T> = Result<T, String>;
@@ -292,9 +295,11 @@ impl Visit<'_> for TailBoundary<'_> {
     }
 
     fn visit_expr_method_call(&mut self, call: &syn::ExprMethodCall) {
-        if ["verify", "decrypt", "decompress"]
+        if ["sign", "verify", "decrypt", "decompress"]
             .iter()
             .any(|name| call.method == *name)
+            || (call.method == "encrypt"
+                && call.receiver.to_token_stream().to_string() == "cencryption")
         {
             self.violation = Some(format!(
                 "callback outside the translated tail: {}",
@@ -587,7 +592,7 @@ fn main() -> Check<()> {
         .nth(1)
         .ok_or("expected the repository root")?;
     let root = Path::new(&root);
-    println!("import JosekitSpec.RustPrimitives\n\nnamespace JosekitSpec.Source\n\nopen JwkIndex (State)\nopen CompactFlow (optionalSegment)\n");
+    println!("import JosekitSpec.RustPrimitives\nimport JosekitSpec.Jwt\nimport JosekitSpec.JsonRoundTrip\n\nnamespace JosekitSpec.Source\n\nopen JwkIndex (State)\nopen CompactFlow (optionalSegment)\n");
     jwk(&rust_file(root, "src/jwk/jwk_set.rs")?)?;
     jws(&rust_file(root, "src/jws/jws_context.rs")?)?;
     jwe(&rust_file(root, "src/jwe/jwe_context.rs")?)?;
@@ -595,6 +600,9 @@ fn main() -> Check<()> {
     jwt(&rust_file(root, "src/jwt/jwt_context.rs")?)?;
     numeric_date(&rust_file(root, "src/jwt/jwt_payload.rs")?)?;
     regressions::extract(root)?;
+    construction::extract(root)?;
+    compact_write::extract(root)?;
+    json_roundtrip::extract(root)?;
     println!("end JosekitSpec.Source");
     Ok(())
 }

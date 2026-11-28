@@ -1,4 +1,5 @@
 import JosekitSpec.Jwt
 import JosekitSpec.JsonSerialization
+import JosekitSpec.JsonRoundTrip
 import JosekitSpec.JwkIndex
 import JosekitSpec.CompactFlow

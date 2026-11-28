@@ -17,3 +17,4 @@ Cargo.lock
 #Cargo.lock
 
 /local
+/mise.local.toml

@@ -5,7 +5,7 @@ use syn::{Block, Item};
 
 use super::{closure_body, method, require, rust_file, Check};
 
-fn require_region(block: &Block, code: &str, context: &str) -> Check<()> {
+pub(super) fn require_region(block: &Block, code: &str, context: &str) -> Check<()> {
     let expected: Block = syn::parse_str(&format!("{{ {code} }}"))
         .map_err(|err| format!("{context}: invalid source rule: {err}"))?;
     let expected: Vec<_> = expected
@@ -73,59 +73,7 @@ fn json_jwe(file: &syn::File) -> Check<()> {
             ),
             name,
         )?;
-        require_region(
-            block,
-            r#"if let Some(val) = aad_b64 {
-                json.push_str(",\"aad\":\"");
-                json.push_str(&val);
-                json.push_str("\"");
-            }"#,
-            name,
-        )?;
-        require_region(
-            block,
-            r#"json.push_str(",\"ciphertext\":\"");
-                util::encode_base64_urlsafe_nopad_buf(&ciphertext, &mut json);
-                json.push_str("\"");"#,
-            name,
-        )?;
     }
-
-    let general = closure_body(
-        method(file, "JweContext", "serialize_general_json_with_selector")?,
-        "InvalidJweFormat",
-    )?;
-    require_region(
-        general,
-        r#"json.push_str("\"recipients\":[");
-        for i in 0..recipient_headers.len() {
-            if i > 0 {
-                json.push_str(",");
-            }
-            let merged = &merged_list[i];
-            let header = &mut recipient_header_list[i];
-            let encrypter = encrypter_list[i];
-            let encrypted_key = encrypter.encrypt(&key, merged, header)?;
-            json.push('{');
-            let has_header = header.len() > 0;
-            if has_header {
-                let header_json = serde_json::to_string(header.claims_set())?;
-                json.push_str("\"header\":");
-                json.push_str(&header_json);
-            }
-            if let Some(val) = encrypted_key {
-                if has_header {
-                    json.push(',');
-                }
-                json.push_str("\"encrypted_key\":\"");
-                util::encode_base64_urlsafe_nopad_buf(&val, &mut json);
-                json.push_str("\"");
-            }
-            json.push_str("}");
-        }
-        json.push_str("]");"#,
-        "General JSON JWE recipients",
-    )?;
 
     let decode = closure_body(
         method(file, "JweContext", "deserialize_json_with_selector")?,
@@ -149,8 +97,8 @@ fn json_jwe(file: &syn::File) -> Check<()> {
   | some (some text) => decode text
   | _ => none
 
-def jsonJweCiphertextMember (ciphertext : ByteArray) (encode : ByteArray → String) : String :=
-  ",\"ciphertext\":\"" ++ encode ciphertext ++ "\""
+def jsonJweCiphertextMember (ciphertext : ByteArray) (encode : ByteArray → String) : Lean.Json :=
+  .str (encode ciphertext)
 
 def jsonJweExternalAad (aad : Option ByteArray) (encode : ByteArray → String) : Option String :=
   (aad.filter (fun bytes => bytes.size != 0)).map encode
@@ -159,17 +107,9 @@ def jsonJweAuthenticationInput (protectedHeader encodedAad : Option String) : St
   (match protectedHeader with | none => "" | some header => header) ++
   (match encodedAad with | none => "" | some aad => "." ++ aad)
 
-def jsonJweAadMember (encodedAad : Option String) : String :=
-  match encodedAad with
-  | none => ""
-  | some aad => ",\"aad\":\"" ++ aad ++ "\""
+def jsonJweAadMember (encodedAad : Option String) : Option Lean.Json :=
+  encodedAad.map Lean.Json.str
 
-def jsonJweRecipient (headerLen : Nat) (header : String) (encodedKey : Option String) : String :=
-  let hasHeader := 0 < headerLen
-  "{" ++ (if hasHeader then "\"header\":" ++ header else "") ++
-    (match encodedKey with
-     | none => ""
-     | some key => (if hasHeader then "," else "") ++ "\"encrypted_key\":\"" ++ key ++ "\"") ++ "}"
 "#
     );
     Ok(())
@@ -301,6 +241,33 @@ fn context_equality(root: &Path, jwe: &syn::File, jwt: &syn::File) -> Check<()> 
             }
         }",
     )?;
+    for (path, name) in [
+        ("src/jws/jws_algorithm.rs", "JwsAlgorithm"),
+        ("src/jwe/jwe_algorithm.rs", "JweAlgorithm"),
+    ] {
+        require_trait_impl(
+            &rust_file(root, path)?,
+            "PartialEq",
+            &format!("Box < dyn {name} >"),
+            &format!(
+                r#"impl PartialEq for Box<dyn {name}> {{
+                    fn eq(&self, other: &Self) -> bool {{ self.name() == other.name() }}
+                }}"#
+            ),
+        )?;
+    }
+    require_trait_impl(
+        &rust_file(root, "src/jwk/key_pair.rs")?,
+        "PartialEq",
+        "Box < dyn KeyPair >",
+        "impl PartialEq for Box<dyn KeyPair> {
+            fn eq(&self, other: &Self) -> bool {
+                self.algorithm() == other.algorithm()
+                    && self.key_id() == other.key_id()
+                    && self.to_der_public_key() == other.to_der_public_key()
+            }
+        }",
+    )?;
     println!(
         r#"def compressionEq (left right : String) : Bool := left == right
 
@@ -315,6 +282,15 @@ def jweContextEq (left right : JweConfig) : Bool :=
 
 def jwtContextEq (left right : List String × JweConfig) : Bool :=
   left.1 == right.1 && jweContextEq left.2 right.2
+
+def jwsAlgorithmEq (left right : String) : Bool := left == right
+
+def jweAlgorithmEq (left right : String) : Bool := left == right
+
+abbrev PublicKeyIdentity := Option String × Option String × List UInt8
+
+def keyPairEq (left right : PublicKeyIdentity) : Bool :=
+  left.1 == right.1 && left.2.1 == right.2.1 && left.2.2 == right.2.2
 "#
     );
     Ok(())

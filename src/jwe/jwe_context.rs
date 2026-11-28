@@ -503,84 +503,27 @@ impl JweContext {
             let (ciphertext, tag) =
                 cencryption.encrypt(&key, iv.as_deref(), content, full_aad.as_bytes())?;
 
-            let mut writed = false;
-            let mut json = String::new();
-            if let Some(val) = protected_b64 {
-                json.push_str("{\"protected\":\"");
-                json.push_str(&val);
-                json.push_str("\"");
-                writed = true;
-            }
-
-            if let Some(val) = header {
-                let unprotected_map = val.claims_set(false);
-                if unprotected_map.len() > 0 {
-                    let unprotected = serde_json::to_string(unprotected_map)?;
-                    json.push_str(if writed { "," } else { "{" });
-                    json.push_str("\"unprotected\":");
-                    json.push_str(&unprotected);
-                    writed = true;
-                }
-            }
-
-            json.push_str(if writed { "," } else { "{" });
-            json.push_str("\"recipients\":[");
+            let mut json = json_jwe_headers(protected_b64, header);
+            let mut recipients = Vec::with_capacity(recipient_headers.len());
             for i in 0..recipient_headers.len() {
-                if i > 0 {
-                    json.push_str(",");
-                }
-
                 let merged = &merged_list[i];
                 let header = &mut recipient_header_list[i];
                 let encrypter = encrypter_list[i];
-
                 let encrypted_key = encrypter.encrypt(&key, merged, header)?;
 
-                json.push('{');
-                let has_header = header.len() > 0;
-                if has_header {
-                    let header_json = serde_json::to_string(header.claims_set())?;
-                    json.push_str("\"header\":");
-                    json.push_str(&header_json);
-                }
-
-                if let Some(val) = encrypted_key {
-                    if has_header {
-                        json.push(',');
-                    }
-                    json.push_str("\"encrypted_key\":\"");
-                    util::encode_base64_urlsafe_nopad_buf(&val, &mut json);
-                    json.push_str("\"");
-                }
-                json.push_str("}");
+                let mut recipient = Map::new();
+                json_jwe_recipient(&mut recipient, Some(header), encrypted_key.as_deref());
+                recipients.push(Value::Object(recipient));
             }
-            json.push_str("]");
-
-            if let Some(val) = aad_b64 {
-                json.push_str(",\"aad\":\"");
-                json.push_str(&val);
-                json.push_str("\"");
-            }
-
-            json.push_str(",\"iv\":\"");
-            if let Some(val) = iv {
-                util::encode_base64_urlsafe_nopad_buf(&val, &mut json);
-            }
-            json.push_str("\"");
-
-            json.push_str(",\"ciphertext\":\"");
-            util::encode_base64_urlsafe_nopad_buf(&ciphertext, &mut json);
-            json.push_str("\"");
-
-            json.push_str(",\"tag\":\"");
-            if let Some(val) = tag {
-                util::encode_base64_urlsafe_nopad_buf(&val, &mut json);
-            }
-            json.push_str("\"");
-
-            json.push_str("}");
-
-            Ok(json)
+            json.insert("recipients".to_owned(), Value::Array(recipients));
+            json_jwe_content(
+                &mut json,
+                aad_b64,
+                iv.as_deref(),
+                &ciphertext,
+                tag.as_deref(),
+            );
+            Ok(serde_json::to_string(&json)?)
         })()
         .map_err(|err| match err.downcast::<JoseError>() {
             Ok(err) => err,
@@ -757,65 +700,10 @@ impl JweContext {
 
             let (ciphertext, tag) = cencryption.encrypt(&key, iv, content, full_aad.as_bytes())?;
 
-            let mut writed = false;
-            let mut json = String::new();
-            if let Some(val) = protected_b64 {
-                json.push_str("{\"protected\":\"");
-                json.push_str(&val);
-                json.push_str("\"");
-                writed = true;
-            }
-
-            if let Some(val) = header {
-                let unprotected_map = val.claims_set(false);
-                if unprotected_map.len() > 0 {
-                    let unprotected = serde_json::to_string(unprotected_map)?;
-                    json.push_str(if writed { "," } else { "{" });
-                    json.push_str("\"unprotected\":");
-                    json.push_str(&unprotected);
-                    writed = true;
-                }
-            }
-
-            if let Some(val) = recipient_header {
-                let header_map = val.claims_set();
-                if header_map.len() > 0 {
-                    let header = serde_json::to_string(header_map)?;
-                    json.push_str(if writed { "," } else { "{" });
-                    json.push_str("\"header\":");
-                    json.push_str(&header);
-                }
-            }
-
-            if let Some(val) = encrypted_key {
-                json.push_str(",\"encrypted_key\":\"");
-                util::encode_base64_urlsafe_nopad_buf(&val, &mut json);
-                json.push_str("\"");
-            }
-
-            if let Some(val) = aad_b64 {
-                json.push_str(",\"aad\":\"");
-                json.push_str(&val);
-                json.push_str("\"");
-            }
-
-            json.push_str(",\"iv\":\"");
-            if let Some(val) = iv {
-                util::encode_base64_urlsafe_nopad_buf(&val, &mut json);
-            }
-            json.push_str("\"");
-
-            json.push_str(",\"ciphertext\":\"");
-            util::encode_base64_urlsafe_nopad_buf(&ciphertext, &mut json);
-            json.push_str("\"");
-
-            json.push_str(",\"tag\":\"");
-            if let Some(val) = tag {
-                util::encode_base64_urlsafe_nopad_buf(&val, &mut json);
-            }
-            json.push_str("\"}");
-
-            Ok(json)
+            let mut json = json_jwe_headers(protected_b64, header);
+            json_jwe_recipient(&mut json, recipient_header, encrypted_key.as_deref());
+            json_jwe_content(&mut json, aad_b64, iv, &ciphertext, tag.as_deref());
+            Ok(serde_json::to_string(&json)?)
         })()
         .map_err(|err| match err.downcast::<JoseError>() {
             Ok(err) => err,
@@ -1261,6 +1149,69 @@ impl JweContext {
             Ok(err) => err,
             Err(err) => JoseError::InvalidJweFormat(err),
         })
+    }
+}
+
+fn json_jwe_headers(
+    protected: Option<String>,
+    header: Option<&JweHeaderSet>,
+) -> Map<String, Value> {
+    let mut json = Map::new();
+    if let Some(protected) = protected {
+        json.insert("protected".to_owned(), Value::String(protected));
+    }
+    if let Some(unprotected) = header.map(|header| header.claims_set(false)) {
+        if !unprotected.is_empty() {
+            json.insert("unprotected".to_owned(), Value::Object(unprotected.clone()));
+        }
+    }
+    json
+}
+
+fn json_jwe_recipient(
+    json: &mut Map<String, Value>,
+    header: Option<&JweHeader>,
+    encrypted_key: Option<&[u8]>,
+) {
+    if let Some(header) = header.filter(|header| header.len() > 0) {
+        json.insert(
+            "header".to_owned(),
+            Value::Object(header.claims_set().clone()),
+        );
+    }
+    if let Some(key) = encrypted_key.filter(|key| !key.is_empty()) {
+        json.insert(
+            "encrypted_key".to_owned(),
+            Value::String(util::encode_base64_urlsafe_nopad(key)),
+        );
+    }
+}
+
+fn json_jwe_content(
+    json: &mut Map<String, Value>,
+    aad: Option<String>,
+    iv: Option<&[u8]>,
+    ciphertext: &[u8],
+    tag: Option<&[u8]>,
+) {
+    if let Some(aad) = aad {
+        json.insert("aad".to_owned(), Value::String(aad));
+    }
+    if let Some(iv) = iv.filter(|iv| !iv.is_empty()) {
+        json.insert(
+            "iv".to_owned(),
+            Value::String(util::encode_base64_urlsafe_nopad(iv)),
+        );
+    }
+    json.insert(
+        "ciphertext".to_owned(),
+        Value::String(util::encode_base64_urlsafe_nopad(ciphertext)),
+    );
+    if let Some(tag) = tag.filter(|tag| !tag.is_empty()) {
+        json.insert(
+            "tag".to_owned(),
+            Value::String(util::encode_base64_urlsafe_nopad(tag)),
+        );
     }
 }
 

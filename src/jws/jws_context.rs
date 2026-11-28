@@ -179,6 +179,9 @@ impl JwsContext {
         F: Fn(usize, &JwsHeader) -> Option<&'a dyn JwsSigner>,
     {
         (|| -> anyhow::Result<String> {
+            if headers.is_empty() {
+                bail!("A JWS must have at least one signature.");
+            }
             let mut payload_modes = headers.iter().map(|header| {
                 let protected = header.claims_set(true);
                 matches!(protected.get("b64"), Some(Value::Bool(false)))
@@ -197,8 +200,7 @@ impl JwsContext {
                 &payload_b64
             };
 
-            let mut result = String::new();
-            result.push_str("{\"signatures\":[");
+            let mut signatures = Vec::with_capacity(headers.len());
 
             for (i, header) in headers.iter().enumerate() {
                 let merged_map = header.to_map();
@@ -227,38 +229,22 @@ impl JwsContext {
                     }
                 }
 
-                if i > 0 {
-                    result.push_str(",");
-                }
-
                 let protected_bytes = serde_json::to_vec(&protected_map)?;
                 let protected_b64 = util::encode_base64_urlsafe_nopad(&protected_bytes);
-
-                let unprotected_map = header.claims_set(false);
-
-                let message = format!("{}.{}", &protected_b64, payload);
-                let signature = signer.sign(message.as_bytes())?;
-
-                result.push_str("{\"protected\":\"");
-                result.push_str(&protected_b64);
-                result.push_str("\"");
-
-                if unprotected_map.len() > 0 {
-                    let unprotected = serde_json::to_string(&unprotected_map)?;
-                    result.push_str(",\"header\":");
-                    result.push_str(&unprotected);
-                }
-
-                result.push_str(",\"signature\":\"");
-                util::encode_base64_urlsafe_nopad_buf(&signature, &mut result);
-                result.push_str("\"}");
+                let signature = json_jws_signature(
+                    protected_b64,
+                    header.claims_set(false),
+                    payload,
+                    signer,
+                    false,
+                )?;
+                signatures.push(Value::Object(signature));
             }
 
-            result.push_str("],\"payload\":");
-            result.push_str(&serde_json::to_string(payload)?);
-            result.push('}');
-
-            Ok(result)
+            let mut json = Map::new();
+            json.insert("signatures".to_owned(), Value::Array(signatures));
+            json.insert("payload".to_owned(), Value::String(payload.to_owned()));
+            Ok(serde_json::to_string(&json)?)
         })()
         .map_err(|err| match err.downcast::<JoseError>() {
             Ok(err) => err,
@@ -341,29 +327,14 @@ impl JwsContext {
                 &payload_b64
             };
 
-            let message = format!("{}.{}", &protected_b64, payload);
-            let signature = signer.sign(message.as_bytes())?;
-
-            let mut json = String::new();
-            json.push_str("{\"protected\":\"");
-            json.push_str(&protected_b64);
-            json.push_str("\"");
-
-            let unprotected = header.claims_set(false);
-            if unprotected.len() > 0 {
-                let unprotcted_json = serde_json::to_string(unprotected)?;
-                json.push_str(",\"header\":");
-                json.push_str(&unprotcted_json);
-            }
-
-            json.push_str(",\"payload\":");
-            json.push_str(&serde_json::to_string(payload)?);
-
-            json.push_str(",\"signature\":\"");
-            util::encode_base64_urlsafe_nopad_buf(&signature, &mut json);
-            json.push_str("\"}");
-
-            Ok(json)
+            let json = json_jws_signature(
+                protected_b64,
+                header.claims_set(false),
+                payload,
+                signer,
+                true,
+            )?;
+            Ok(serde_json::to_string(&json)?)
         })()
         .map_err(|err| match err.downcast::<JoseError>() {
             Ok(err) => err,
@@ -665,4 +636,28 @@ impl JwsContext {
             Err(err) => JoseError::InvalidJwsFormat(err),
         })
     }
+}
+
+fn json_jws_signature(
+    protected: String,
+    header: &Map<String, Value>,
+    payload: &str,
+    signer: &dyn JwsSigner,
+    flattened: bool,
+) -> Result<Map<String, Value>, JoseError> {
+    let message = format!("{}.{}", &protected, payload);
+    let signature = signer.sign(message.as_bytes())?;
+    let mut json = Map::new();
+    json.insert("protected".to_owned(), Value::String(protected));
+    if !header.is_empty() {
+        json.insert("header".to_owned(), Value::Object(header.clone()));
+    }
+    if flattened {
+        json.insert("payload".to_owned(), Value::String(payload.to_owned()));
+    }
+    json.insert(
+        "signature".to_owned(),
+        Value::String(util::encode_base64_urlsafe_nopad(signature)),
+    );
+    Ok(json)
 }

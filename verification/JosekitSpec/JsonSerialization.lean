@@ -31,13 +31,8 @@ def externalAadMember (aad : Option ByteArray) (encode : ByteArray → String) :
   let bytes ← aad
   if bytes.size = 0 then none else some (encode bytes)
 
-/-- Each recipient has an object with optional header and encrypted-key members. -/
-def recipientObject (header encryptedKey : Option String) : String :=
-  "{" ++ String.intercalate "," ((header.map ("\"header\":" ++ ·)).toList ++
-    (encryptedKey.map (fun key => "\"encrypted_key\":\"" ++ key ++ "\"")).toList) ++ "}"
-
 private def emptyObject : Json := Json.mkObj []
-private def text (value : Json) : Option String := value.getStr?.toOption
+def text (value : Json) : Option String := value.getStr?.toOption
 
 def jsonCiphertext (value : Json) : Option String :=
   (value.getObjVal? "ciphertext").toOption >>= text
@@ -51,13 +46,13 @@ theorem jsonCiphertext_missing : jsonCiphertext (Json.mkObj []) = none := by dec
 theorem jsonCiphertext_not_string :
     jsonCiphertext (Json.mkObj [("ciphertext", .null)]) = none := by decide
 
-private def readObj (value : Json) : Option Json :=
+def readObj (value : Json) : Option Json :=
   value.getObj?.toOption.map fun _ => value
 
 private def encodedHeader (segment : String) : Option Json :=
   base64url segment >>= jsonBytes >>= readObj
 
-private def members (value : Json) (field : String) : Option (List Json) := do
+def members (value : Json) (field : String) : Option (List Json) := do
   let _ ← readObj value
   let list ← optionalField value field (fun v => v.getArr?.toOption.map Array.toList)
   match list with

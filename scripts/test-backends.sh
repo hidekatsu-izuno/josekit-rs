@@ -7,6 +7,23 @@ pure_rust_features=aes-cbc-hmac-rustcrypto,aes-gcm-rustcrypto,aes-kw-rustcrypto,
 pure_rust_features+=,ed25519-dalek,ed448-goldilocks-plus,hmac-rustcrypto,pbkdf2-rustcrypto
 pure_rust_features+=,rsa-rustcrypto,x25519-dalek,x448-goldilocks-plus
 
+has_libressl_header() {
+    grep -Eq '^[[:blank:]]*#[[:blank:]]*define[[:blank:]]+LIBRESSL_VERSION_NUMBER[[:blank:]]' \
+        "$1/include/openssl/opensslv.h" 2>/dev/null
+}
+
+find_libressl_prefix() {
+    local prefix
+    for prefix in "$PWD/local/libressl" /opt/homebrew/opt/libressl /usr/local/opt/libressl \
+        /opt/libressl /usr/local /usr; do
+        if has_libressl_header "$prefix"; then
+            printf '%s\n' "$prefix"
+            return
+        fi
+    done
+    return 1
+}
+
 test_backend() {
     local backend=$1
     shift
@@ -29,15 +46,20 @@ test_backend() {
             cargo test --target-dir "$target_dir" "$@"
             ;;
         libressl)
-            if [[ -z ${LIBRESSL_DIR:-} ]] ||
-                ! grep -Eq '^#define[[:blank:]]+LIBRESSL_VERSION_NUMBER[[:blank:]]' "$LIBRESSL_DIR/include/openssl/opensslv.h" 2>/dev/null; then
-                printf 'Set LIBRESSL_DIR to a LibreSSL installation prefix with headers and libraries.\n' >&2
+            local prefix=${LIBRESSL_DIR:-}
+            if [[ -z $prefix ]] && ! prefix=$(find_libressl_prefix); then
+                printf 'LibreSSL was not found. Install it under local/libressl or set LIBRESSL_DIR.\n' >&2
                 return 2
             fi
+            if ! has_libressl_header "$prefix"; then
+                printf 'LIBRESSL_DIR does not point to a LibreSSL installation: %s\n' "$prefix" >&2
+                return 2
+            fi
+            printf 'Using LibreSSL from %s\n' "$prefix"
             (
                 unset OPENSSL_INCLUDE_DIR OPENSSL_LIB_DIR
-                export OPENSSL_DIR="$LIBRESSL_DIR"
-                library_path="$LIBRESSL_DIR/lib64:$LIBRESSL_DIR/lib"
+                export OPENSSL_DIR="$prefix"
+                library_path="$prefix/lib64:$prefix/lib"
                 export LD_LIBRARY_PATH="$library_path${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
                 export DYLD_LIBRARY_PATH="$library_path${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
                 cargo test --target-dir "$target_dir" --no-default-features \
@@ -54,11 +76,15 @@ fi
 
 case "$selection" in
     all)
-        status=0
+        failed_backends=()
         for backend in pure-rust openssl libressl aws-lc wasm-wasi; do
-            test_backend "$backend" "$@" || status=1
+            test_backend "$backend" "$@" || failed_backends+=("$backend (exit $?)")
         done
-        exit "$status"
+        if [[ -n ${failed_backends[0]:-} ]]; then
+            printf '\nBackend failures\n' >&2
+            printf '  %s\n' "${failed_backends[@]}" >&2
+            exit 1
+        fi
         ;;
     pure-rust|openssl|libressl|aws-lc|wasm-wasi)
         test_backend "$selection" "$@"

@@ -89,14 +89,29 @@ cargo build --release
 GitHub Actions runs `cargo test` for Pure Rust, OpenSSL, LibreSSL, AWS-LC, and WASI.
 Running `cargo test` directly uses the selected Cargo features.
 To run all five locally, install Node.js 20 or later and the `wasm32-wasip1`
-Rust target, then set `LIBRESSL_DIR` to the LibreSSL installation prefix.
+Rust target, and make a LibreSSL installation available.
 
 ```sh
 rustup target add wasm32-wasip1
-LIBRESSL_DIR=/path/to/libressl mise run test
+mise run test
+```
+
+The script uses `LIBRESSL_DIR` when set. Otherwise it checks `local/libressl`
+in the repository, the Homebrew prefixes `/opt/homebrew/opt/libressl` and
+`/usr/local/opt/libressl`, then `/opt/libressl`, `/usr/local`, and `/usr`.
+It checks for LibreSSL headers and prints the prefix it selected.
+For a custom installation, set `LIBRESSL_DIR=/path/to/libressl` in the command
+environment, or save it in the repository's `mise.local.toml`:
+
+```toml
+[env]
+LIBRESSL_DIR = "/path/to/libressl"
 ```
 
 The task runs `./scripts/test-backends.sh`, which can also be run directly.
+When running all backends, the script continues after a failure and reports
+the failed backends and their exit codes at the end. The LibreSSL step fails
+if its configured prefix is invalid or no installation is found.
 Pass `pure-rust`, `openssl`, `libressl`, `aws-lc`, or `wasm-wasi` to run one
 configuration. Pass `all` before any Cargo arguments intended for all backends.
 Additional arguments are forwarded to `cargo test`. The `aws-lc` configuration

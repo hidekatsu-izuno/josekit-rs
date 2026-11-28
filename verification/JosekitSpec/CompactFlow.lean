@@ -6,6 +6,12 @@ structure Outcome (Event : Type) where
   calls : List Event
   payload : Option ByteArray
 
+structure JweWriteCall where
+  key : ByteArray
+  iv : Option ByteArray
+  plaintext : ByteArray
+  aad : ByteArray
+
 def jwsInputBytes (header payload : ByteArray) : ByteArray :=
   header ++ ⟨#[46]⟩ ++ payload
 
