@@ -89,12 +89,18 @@ cargo build --release
 GitHub Actions runs `cargo test` for Pure Rust, OpenSSL, LibreSSL, AWS-LC, and WASI.
 Running `cargo test` directly uses the selected Cargo features.
 To run all five locally, install Node.js 20 or later and the `wasm32-wasip1`
-Rust target, and make a LibreSSL installation available.
+Rust target. If LibreSSL is missing, install it once with the mise task below.
 
 ```sh
 rustup target add wasm32-wasip1
+mise run install-libressl
 mise run test
 ```
+
+The install task builds LibreSSL 4.4.1 from a checksum-verified release archive
+and installs it under `local/libressl` without elevated privileges. It requires
+`curl`, a C compiler and `make`. Subsequent test runs find this installation
+automatically.
 
 The script uses `LIBRESSL_DIR` when set. Otherwise it checks `local/libressl`
 in the repository, the Homebrew prefixes `/opt/homebrew/opt/libressl` and

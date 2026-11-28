@@ -48,7 +48,7 @@ test_backend() {
         libressl)
             local prefix=${LIBRESSL_DIR:-}
             if [[ -z $prefix ]] && ! prefix=$(find_libressl_prefix); then
-                printf 'LibreSSL was not found. Install it under local/libressl or set LIBRESSL_DIR.\n' >&2
+                printf "LibreSSL was not found. Run 'mise run install-libressl' or set LIBRESSL_DIR.\n" >&2
                 return 2
             fi
             if ! has_libressl_header "$prefix"; then
