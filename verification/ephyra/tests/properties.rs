@@ -161,21 +161,46 @@ fn fresh_context_equals_its_clone(jwt: bool) {
     }
 }
 
+#[ephyra::test(gen = (gens::int(..), gens::int(10u32..=32)), tests = 6000)]
+fn jwt_fractional_dates_round_to_nearest_even_nanosecond(input: (u32, u32)) {
+    let (ticks, bits) = input;
+    // Powers of two keep the input exact in binary64. At 10 bits, odd ticks
+    // fall exactly halfway between two nanoseconds.
+    let scale = 1u64 << bits;
+    let seconds = f64::from(ticks) / scale as f64;
+    let scaled = u64::from(ticks) * 1_000_000_000;
+    let nanos = scaled / scale;
+    let remainder = scaled % scale;
+    let round_up = remainder > scale / 2 || (remainder == scale / 2 && nanos % 2 == 1);
+    let expected = SystemTime::UNIX_EPOCH + Duration::from_nanos(nanos + u64::from(round_up));
+
+    let mut payload = JwtPayload::new();
+    for claim in ["exp", "nbf", "iat"] {
+        payload.set_claim(claim, Some(json!(seconds))).unwrap();
+    }
+    assert_eq!(payload.expires_at(), Some(expected));
+    assert_eq!(payload.not_before(), Some(expected));
+    assert_eq!(payload.issued_at(), Some(expected));
+}
+
 fn assert_integer_dates_round_trip(seconds: u64) {
     let mut payload = JwtPayload::new();
     let Some(input) = SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(seconds)) else {
-        for claim in ["nbf", "iat"] {
+        for claim in ["exp", "nbf", "iat"] {
             assert!(payload.set_claim(claim, Some(json!(seconds))).is_err());
         }
         return;
     };
+    payload.set_expires_at(&input);
     payload.set_not_before(&input);
     payload.set_issued_at(&input);
+    assert_eq!(payload.expires_at(), Some(input));
     assert_eq!(payload.not_before(), Some(input));
     assert_eq!(payload.issued_at(), Some(input));
 
     let claims: Map<String, Value> = serde_json::from_str(&payload.to_string()).unwrap();
     let decoded = JwtPayload::from_map(claims).unwrap();
+    assert_eq!(decoded.expires_at(), Some(input));
     assert_eq!(decoded.not_before(), Some(input));
     assert_eq!(decoded.issued_at(), Some(input));
 }
