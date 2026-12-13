@@ -59,17 +59,17 @@ anyhow = "1"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-base64 = "0.22"
+base64 = "0.23"
 flate2 = "1"
 time = "0.3"
-openssl = { version = "0.10.82", optional = true }
+openssl = { version = "0.10", optional = true }
 aes = { version = "0.9", optional = true }
 aes-gcm = { version = "0.11", default-features = false, features = ["aes"], optional = true }
 aes-kw = { version = "0.3.1", optional = true }
-aws-lc-rs = { version = "1.19", default-features = false, features = ["non-fips"], optional = true }
+aws-lc-rs = { version = "1", default-features = false, features = ["non-fips"], optional = true }
 cbc = { version = "0.2", features = ["alloc"], optional = true }
 ed25519-dalek = { version = "3", optional = true }
-ed448-goldilocks-plus = { version = "0.18.1", default-features = false, optional = true }
+ed448-goldilocks-plus = { version = "0.18", default-features = false, optional = true }
 getrandom = { version = "0.4", default-features = false, features = ["std", "sys_rng"], optional = true }
 hmac = { version = "0.13", optional = true }
 k256 = { version = "0.14", default-features = false, features = ["ecdh"], optional = true }
